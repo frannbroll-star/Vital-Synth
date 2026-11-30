@@ -29,6 +29,7 @@ enum VitalColors {
     static let rotaryBorder = Color(red: 68/255,  green: 71/255,  blue: 74/255)
     static let powerOn      = Color(red: 170/255, green: 136/255, blue: 255/255)
     static let powerOff     = Color(red: 72/255,  green: 74/255,  blue: 77/255)
+    static let modRing      = Color(red: 80/255,  green: 230/255, blue: 110/255) // knob mod ring
 
     // Effect accents (Vital skin)
     static let fxChorus     = Color(red: 170/255, green: 136/255, blue: 255/255)
@@ -49,6 +50,8 @@ struct VitalKnob: View {
     @Binding var value: Float
     var size: CGFloat = 44
     var color: Color = VitalColors.accent
+    /// Vital parameter name. When set, the knob accepts mod-source drops and shows a mod ring.
+    var modDestination: String? = nil
 
     @State private var startValue: Float = 0
 
@@ -85,9 +88,269 @@ struct VitalKnob: View {
                     }
                     .onEnded { _ in startValue = value }
             )
+            .modifier(KnobModRingModifier(destination: modDestination, value: value, size: size))
             if !label.isEmpty {
                 VitalKnobLabel(label)
             }
+        }
+        .modifier(KnobModDropModifier(destination: modDestination))
+    }
+}
+
+// MARK: - Modulation: drag & drop + knob rings
+
+private struct VitalModEngineKey: EnvironmentKey {
+    static let defaultValue: VitalAudioEngine? = nil
+}
+
+extension EnvironmentValues {
+    /// Engine used by knobs for drag & drop and mod rings (set once in ContentView).
+    var vitalModEngine: VitalAudioEngine? {
+        get { self[VitalModEngineKey.self] }
+        set { self[VitalModEngineKey.self] = newValue }
+    }
+}
+
+/// Drag payload for ENV / LFO / RND / MACRO labels.
+enum ModSourceDrag {
+    static let prefix = "vitalmod:"
+
+    static func provider(_ source: String) -> NSItemProvider {
+        NSItemProvider(object: (prefix + source) as NSString)
+    }
+
+    static func source(from text: String) -> String? {
+        text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : nil
+    }
+
+    /// Compact badge name: env_1 → E1, lfo_2 → L2, random_3 → R3, macro_control_4 → M4.
+    static func shortName(_ source: String) -> String {
+        let number = source.split(separator: "_").last.map(String.init) ?? ""
+        if source.hasPrefix("env_") { return "E" + number }
+        if source.hasPrefix("lfo_") { return "L" + number }
+        if source.hasPrefix("random_") { return "R" + number }
+        if source.hasPrefix("macro_control_") { return "M" + number }
+        if source == "mod_wheel" { return "MW" }
+        return String(source.prefix(3)).uppercased()
+    }
+
+    static func longName(_ source: String) -> String {
+        source.replacingOccurrences(of: "macro_control", with: "macro")
+            .replacingOccurrences(of: "random", with: "rnd")
+            .replacingOccurrences(of: "_", with: " ")
+            .uppercased()
+    }
+}
+
+private extension View {
+    /// Makes a source label draggable onto any knob (touch and hold, then drag).
+    func modSourceDrag(_ source: String) -> some View {
+        onDrag { ModSourceDrag.provider(source) }
+    }
+}
+
+private struct ModSourceDropDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    let onSource: @MainActor (String) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [UTType.utf8PlainText])
+    }
+
+    func dropEntered(info: DropInfo) { isTargeted = true }
+
+    func dropExited(info: DropInfo) { isTargeted = false }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard let provider = info.itemProviders(for: [UTType.utf8PlainText]).first else { return false }
+        let deliver = onSource
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let text = object as? NSString,
+                  let source = ModSourceDrag.source(from: text as String) else { return }
+            Task { @MainActor in deliver(source) }
+        }
+        return true
+    }
+}
+
+private struct KnobModDropModifier: ViewModifier {
+    let destination: String?
+    @Environment(\.vitalModEngine) private var engine
+    @State private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        if let destination, let engine {
+            content
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isTargeted ? VitalColors.modRing : Color.clear, lineWidth: 2)
+                        .padding(-3)
+                        .allowsHitTesting(false)
+                )
+                .onDrop(of: [UTType.utf8PlainText], delegate: ModSourceDropDelegate(
+                    isTargeted: $isTargeted,
+                    onSource: { source in
+                        engine.assignModulation(source: source, destination: destination)
+                    }
+                ))
+        } else {
+            content
+        }
+    }
+}
+
+private struct KnobModRingModifier: ViewModifier {
+    let destination: String?
+    let value: Float
+    let size: CGFloat
+    @Environment(\.vitalModEngine) private var engine
+
+    func body(content: Content) -> some View {
+        if let destination, let engine {
+            content.overlay(
+                ModRingLayer(engine: engine, destination: destination, value: value, size: size)
+            )
+        } else {
+            content
+        }
+    }
+}
+
+/// Annulus used as the ring's touch area, so the knob centre still moves the knob itself.
+private struct ModRingHitShape: Shape {
+    let innerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.addEllipse(in: rect)
+        p.addEllipse(in: CGRect(x: rect.midX - innerRadius, y: rect.midY - innerRadius,
+                                width: innerRadius * 2, height: innerRadius * 2))
+        return p
+    }
+}
+
+/// Green modulation range around a knob. Slide up/down or tap on it to set the amount.
+private struct ModRingLayer: View {
+    @ObservedObject var engine: VitalAudioEngine
+    let destination: String
+    let value: Float
+    let size: CGFloat
+
+    @State private var selectedSource: String? = nil
+    @State private var startAmount: Float = 0
+    @State private var isSliding = false
+
+    var body: some View {
+        let connections = engine.modulations(to: destination)
+        if let active = activeConnection(in: connections) {
+            ZStack {
+                ring(active)
+                badge(active, connections: connections)
+                    .offset(x: size / 2 + 2, y: -(size / 2))
+            }
+        }
+    }
+
+    private func activeConnection(in list: [ModConnection]) -> ModConnection? {
+        list.first { $0.source == selectedSource }
+            ?? list.first { $0.amount != 0 }
+            ?? list.first
+    }
+
+    private func ring(_ c: ModConnection) -> some View {
+        let end = c.bipolar ? value + c.amount / 2 : value + c.amount
+        let start = c.bipolar ? value - c.amount / 2 : value
+        let low = CGFloat(max(0, min(1, min(start, end))))
+        let high = CGFloat(max(0, min(1, max(start, end))))
+        let diameter = size + 8
+        let side = size + 16
+        let dotAngle = Double(max(0, min(1, end))) * 270.0 - 135.0
+
+        return ZStack {
+            Circle()
+                .trim(from: 0, to: 0.75)
+                .stroke(VitalColors.modRing.opacity(0.22), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(135))
+                .frame(width: diameter, height: diameter)
+            Circle()
+                .trim(from: low * 0.75, to: high * 0.75)
+                .stroke(VitalColors.modRing, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(135))
+                .frame(width: diameter, height: diameter)
+            Circle()
+                .fill(VitalColors.modRing)
+                .frame(width: 4.5, height: 4.5)
+                .offset(y: -diameter / 2)
+                .rotationEffect(.degrees(dotAngle))
+        }
+        .opacity(c.bypass ? 0.35 : 1)
+        .frame(width: side, height: side)
+        .contentShape(ModRingHitShape(innerRadius: max(8, size / 2 - 3)), eoFill: true)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { g in
+                    if g.translation == .zero {
+                        startAmount = c.amount
+                        selectedSource = c.source
+                        isSliding = false
+                    }
+                    if abs(g.translation.height) > 3 { isSliding = true }
+                    if isSliding {
+                        setAmount(startAmount + Float(-g.translation.height / 200), source: c.source)
+                    }
+                }
+                .onEnded { g in
+                    // A tap (no slide) moves the end of the range to the tapped position.
+                    if !isSliding && abs(g.translation.width) < 6 && abs(g.translation.height) < 6 {
+                        let dx = Double(g.location.x - side / 2)
+                        let dy = Double(g.location.y - side / 2)
+                        let degrees = atan2(dx, -dy) * 180 / Double.pi
+                        let position = Float(max(0, min(1, (degrees + 135) / 270)))
+                        let offset = position - value
+                        let amount = c.bipolar ? abs(offset) * 2 * (c.amount < 0 ? -1 : 1) : offset
+                        setAmount(amount, source: c.source)
+                    }
+                    isSliding = false
+                }
+        )
+    }
+
+    private func setAmount(_ amount: Float, source: String) {
+        engine.setRingModulation(source: source, destination: destination, amount: amount)
+    }
+
+    /// Source name (amount while sliding). Opens a menu to pick a source, flip polarity or remove.
+    private func badge(_ active: ModConnection, connections: [ModConnection]) -> some View {
+        let extra = connections.count > 1 ? "+\(connections.count - 1)" : ""
+        let text = isSliding ? active.amountPercentText : ModSourceDrag.shortName(active.source) + extra
+        return Menu {
+            ForEach(connections) { c in
+                Button { selectedSource = c.source } label: {
+                    Label("\(ModSourceDrag.longName(c.source))  \(c.amountPercentText)",
+                          systemImage: c.source == active.source ? "checkmark" : "waveform")
+                }
+            }
+            Divider()
+            Button(active.bipolar ? "Set Unipolar" : "Set Bipolar") {
+                engine.setModulationBipolar(source: active.source, destination: destination, !active.bipolar)
+            }
+            Button(role: .destructive) {
+                engine.removeRingModulation(source: active.source, destination: destination)
+                selectedSource = nil
+            } label: {
+                Label("Remove \(ModSourceDrag.longName(active.source))", systemImage: "trash")
+            }
+        } label: {
+            Text(text)
+                .font(.system(size: 6.5, weight: .black, design: .monospaced))
+                .foregroundColor(.black)
+                .fixedSize()
+                .padding(.horizontal, 2.5).padding(.vertical, 1.5)
+                .background(VitalColors.modRing)
+                .cornerRadius(2)
         }
     }
 }
@@ -470,6 +733,9 @@ private func sectionChrome<Content: View>(@ViewBuilder content: () -> Content) -
         .clipShape(RoundedRectangle(cornerRadius: 5))
 }
 
+/// Exact percentage label ("0 %" … "100 %") for knobs shown as a percent.
+private func percentLabel(_ v: Float) -> String { "\(Int((v * 100).rounded())) %" }
+
 /// Compact ◀ value ▶ stepper for tempo-synced rates (names come from the caller).
 private func tempoStepper(label: String, names: [String], value: Int, color: Color,
                           onChange: @escaping (Int) -> Void) -> some View {
@@ -519,6 +785,10 @@ struct OscillatorSection: View {
     var tuneValue: Float? = nil
     var onTuneChanged: ((Float) -> Void)? = nil
     var onEditWavetable: (() -> Void)? = nil
+    /// Unison BLEND (osc_N_unison_blend). The knob is hidden when nil.
+    var unisonBlend: Binding<Float>? = nil
+    /// DIRECT OUT switch. Hidden when nil.
+    var directOut: Binding<Bool>? = nil
 
     @State private var tune: Float = 0.5
     @State private var transStartVal: Float = 0
@@ -643,6 +913,8 @@ struct OscillatorSection: View {
         "vital", "vitaltable", "json"
     ]
 
+    private func modName(_ suffix: String) -> String { "osc_\(oscNumber)_\(suffix)" }
+
     // 1. Level + Pan + Destination (title moved to vertical strip)
     private var colPower: some View {
         VStack(spacing: 0) {
@@ -652,8 +924,8 @@ struct OscillatorSection: View {
                 .background(VitalColors.bodyHeading)
 
             VStack(spacing: 4) {
-                VitalKnob(label: "LEVEL", value: $level, size: knobSize, color: VitalColors.accent)
-                VitalKnob(label: "PAN", value: $pan, size: knobSize, color: VitalColors.accent)
+                VitalKnob(label: "LEVEL", value: $level, size: knobSize, color: VitalColors.accent, modDestination: modName("level"))
+                VitalKnob(label: "PAN", value: $pan, size: knobSize, color: VitalColors.accent, modDestination: modName("pan"))
             }
             .padding(.top, 6)
 
@@ -703,7 +975,7 @@ struct OscillatorSection: View {
             VitalKnob(label: "TUNE", value: Binding(
                 get: { tuneValue ?? tune },
                 set: { tune = $0; onTuneChanged?($0) }
-            ), size: knobSize, color: VitalColors.accent)
+            ), size: knobSize, color: VitalColors.accent, modDestination: modName("tune"))
                 .padding(.top, 8)
             Spacer(minLength: 0)
         }
@@ -768,7 +1040,7 @@ struct OscillatorSection: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(isOn ? 1 : 0.4)
 
-                VitalKnob(label: "WT POS", value: $waveFrame, size: 26, color: VitalColors.modTeal)
+                VitalKnob(label: "WT POS", value: $waveFrame, size: 26, color: VitalColors.modTeal, modDestination: modName("wave_frame"))
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 4)
@@ -800,11 +1072,31 @@ struct OscillatorSection: View {
             }
             .padding(.top, 8)
 
-            VitalKnob(label: "DETUNE", value: $unisonDetune, size: 42, color: VitalColors.accent)
-                .padding(.top, 6)
+            HStack(alignment: .bottom, spacing: 14) {
+                VStack(spacing: 1) {
+                    VitalKnob(label: "DETUNE", value: $unisonDetune, size: 42, color: VitalColors.accent,
+                              modDestination: modName("unison_detune"))
+                    unisonPercent(unisonDetune)
+                }
+                if let unisonBlend {
+                    VStack(spacing: 1) {
+                        VitalKnob(label: "BLEND", value: unisonBlend, size: 30, color: VitalColors.accent,
+                                  modDestination: modName("unison_blend"))
+                        unisonPercent(unisonBlend.wrappedValue)
+                    }
+                }
+            }
+            .padding(.top, 6)
             Spacer(minLength: 0)
         }
-        .frame(width: 88)
+        .frame(width: unisonBlend == nil ? 88 : 118)
+    }
+
+    private func unisonPercent(_ v: Float) -> some View {
+        Text(percentLabel(v))
+            .font(.system(size: 8, weight: .bold, design: .monospaced))
+            .foregroundColor(VitalColors.accent)
+            .fixedSize()
     }
 
     // 5. Phase — larger knob like desktop
@@ -814,9 +1106,22 @@ struct OscillatorSection: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 5)
                 .background(VitalColors.bodyHeading)
-            VitalKnob(label: "PHASE", value: $phase, size: 48, color: VitalColors.accent)
+            VitalKnob(label: "PHASE", value: $phase, size: 48, color: VitalColors.accent, modDestination: modName("phase"))
                 .padding(.top, 14)
             Spacer(minLength: 0)
+            if let directOut {
+                Button { directOut.wrappedValue.toggle() } label: {
+                    Text("DIRECT OUT")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(directOut.wrappedValue ? .black : VitalColors.labelText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(directOut.wrappedValue ? VitalColors.accent : VitalColors.widgetBg)
+                        .cornerRadius(3)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 5).padding(.bottom, 6)
+            }
         }
         .frame(width: 78)
     }
@@ -831,7 +1136,7 @@ struct OscillatorSection: View {
 
             typeBrowser(names: spectralMorphNames, selected: $spectralMorphType, color: VitalColors.modTeal)
                 .padding(.top, 4)
-            VitalKnob(label: "AMT", value: $spectralMorphAmount, size: knobSize, color: VitalColors.modTeal)
+            VitalKnob(label: "AMT", value: $spectralMorphAmount, size: knobSize, color: VitalColors.modTeal, modDestination: modName("spectral_morph_amount"))
                 .padding(.top, 4)
             Spacer(minLength: 0)
         }
@@ -848,8 +1153,11 @@ struct OscillatorSection: View {
 
             typeBrowser(names: distortionNames, selected: $distortionType, color: VitalColors.warmOrange)
                 .padding(.top, 4)
-            VitalKnob(label: "AMT", value: $distortionAmount, size: knobSize, color: VitalColors.warmOrange)
+            VitalKnob(label: "AMT", value: $distortionAmount, size: knobSize, color: VitalColors.warmOrange, modDestination: modName("distortion_amount"))
                 .padding(.top, 4)
+            Text(percentLabel(distortionAmount))
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundColor(VitalColors.warmOrange)
             Spacer(minLength: 0)
         }
         .frame(width: 88)
@@ -890,7 +1198,8 @@ private struct WavetableDropDelegate: DropDelegate {
     func validateDrop(info: DropInfo) -> Bool {
         // Accept the drag session; extension filtering happens on load.
         // Files.app often omits public.file-url from the advertised types.
-        true
+        // Mod-source drags (plain text) belong to the knobs, not the wavetable loader.
+        !info.hasItemsConforming(to: [UTType.utf8PlainText])
     }
 
     func dropEntered(info: DropInfo) {
@@ -1016,10 +1325,10 @@ struct SampleSection: View {
                 HStack(spacing: 14) {
                     VitalKnob(label: "LEVEL", value: Binding(
                         get: { engine.sampleLevel }, set: { engine.setSampleLevel($0) }
-                    ), size: 36, color: VitalColors.accent)
+                    ), size: 36, color: VitalColors.accent, modDestination: "sample_level")
                     VitalKnob(label: "PAN", value: Binding(
                         get: { engine.samplePan }, set: { engine.setSamplePan($0) }
-                    ), size: 36, color: VitalColors.accent)
+                    ), size: 36, color: VitalColors.accent, modDestination: "sample_pan")
                     VStack(spacing: 3) {
                         Button { showSamplePicker = true } label: {
                             Text("LOAD")
@@ -1134,16 +1443,16 @@ struct FilterSection: View {
                         .frame(maxWidth: .infinity).frame(height: 60)
                         .opacity(isOn ? 1 : 0.45)
                     HStack(spacing: 0) {
-                        VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor)
+                        VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff")
                         Spacer(minLength: 6)
-                        VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor)
+                        VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance")
                         Spacer(minLength: 6)
-                        VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor)
+                        VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive")
                         Spacer(minLength: 6)
-                        VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor)
+                        VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend")
                         if let keytrack {
                             Spacer(minLength: 6)
-                            VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor)
+                            VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack")
                         }
                         Spacer(minLength: 0)
                     }
@@ -1188,6 +1497,7 @@ struct ModulationSidePanel: View {
                                 .background(envTab == i ? VitalColors.modTeal : VitalColors.bodyHeading)
                                 .cornerRadius(2)
                         }.buttonStyle(.plain)
+                        .modSourceDrag("env_\(i + 1)")
                     }
                     Spacer()
                 }
@@ -1208,15 +1518,15 @@ struct ModulationSidePanel: View {
                     .frame(height: 78)
 
                     HStack(spacing: 0) {
-                        VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal)
+                        VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_attack")
                         Spacer(minLength: 4)
-                        VitalKnob(label: "HLD", value: stages.hold, size: 34, color: VitalColors.modTeal)
+                        VitalKnob(label: "HLD", value: stages.hold, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_hold")
                         Spacer(minLength: 4)
-                        VitalKnob(label: "DEC", value: stages.decay, size: 34, color: VitalColors.modTeal)
+                        VitalKnob(label: "DEC", value: stages.decay, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_decay")
                         Spacer(minLength: 4)
-                        VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal)
+                        VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_sustain")
                         Spacer(minLength: 4)
-                        VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal)
+                        VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_release")
                     }
                     .padding(.horizontal, 4)
                 }
@@ -1315,6 +1625,7 @@ struct ModulationSidePanel: View {
                                     .background(lfoTab == i ? VitalColors.modTeal : VitalColors.bodyHeading)
                                     .cornerRadius(2)
                             }.buttonStyle(.plain)
+                            .modSourceDrag("lfo_\(i + 1)")
                         }
                     }
                 }
@@ -1391,12 +1702,12 @@ struct ModulationSidePanel: View {
                         VitalKnob(label: "RATE", value: Binding(
                             get: { engine.lfoRates[safe: lfoTab] ?? 0.25 },
                             set: { engine.setLfoRate(lfoTab, $0) }
-                        ), size: 32, color: VitalColors.modTeal)
+                        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_frequency")
                         Spacer(minLength: 8)
                         VitalKnob(label: "PHASE", value: Binding(
                             get: { engine.lfoPhases[safe: lfoTab] ?? 0 },
                             set: { engine.setLfoPhase(lfoTab, $0) }
-                        ), size: 32, color: VitalColors.modTeal)
+                        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_phase")
                         Spacer(minLength: 8)
                         VitalKnob(label: "AMT", value: Binding(
                             get: { engine.lfoAmounts[safe: lfoTab] ?? 0 },
@@ -1468,6 +1779,7 @@ struct ModulationSidePanel: View {
                                 .background(randomTab == i ? VitalColors.warmOrange : VitalColors.bodyHeading)
                                 .cornerRadius(2)
                         }.buttonStyle(.plain)
+                        .modSourceDrag("random_\(i + 1)")
                     }
                     Spacer()
                 }
@@ -1501,7 +1813,7 @@ struct ModulationSidePanel: View {
                     VitalKnob(label: "RATE", value: Binding(
                         get: { engine.randomRate[safe: randomTab] ?? 0.25 },
                         set: { engine.setRandomRate(randomTab, $0) }
-                    ), size: 32, color: VitalColors.warmOrange)
+                    ), size: 32, color: VitalColors.warmOrange, modDestination: "random_\(randomTab + 1)_frequency")
                     Spacer()
                 }
                 .padding(10)
@@ -1567,7 +1879,7 @@ struct AdvancedTab: View {
 
                         VitalKnob(label: "GLIDE", value: Binding(
                             get: { engine.glide }, set: { engine.setGlide($0) }
-                        ), size: 34, color: VitalColors.accent)
+                        ), size: 34, color: VitalColors.accent, modDestination: "portamento_time")
 
                         VitalKnob(label: "PB RANGE", value: Binding(
                             get: { engine.pitchBendRange / 48 },
@@ -1629,7 +1941,7 @@ struct AdvancedTab: View {
                                 default: engine.setOsc1DetunePower($0)
                                 }
                             }
-                        ), size: 34, color: VitalColors.accent)
+                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_power")
                         VitalKnob(label: "RND PHASE", value: Binding(
                             get: {
                                 switch n {
@@ -1645,19 +1957,24 @@ struct AdvancedTab: View {
                                 default: engine.setOsc1RandomPhase($0)
                                 }
                             }
-                        ), size: 34, color: VitalColors.modTeal)
-                        VitalKnob(label: "UNI BLEND", value: Binding(
-                            get: { engine.oscUnisonBlend[i] },
-                            set: { engine.setOscUnisonBlend(i, $0) }
-                        ), size: 34, color: VitalColors.accent)
+                        ), size: 34, color: VitalColors.modTeal, modDestination: "osc_\(n)_random_phase")
+                        VStack(spacing: 1) {
+                            VitalKnob(label: "UNI BLEND", value: Binding(
+                                get: { engine.oscUnisonBlend[i] },
+                                set: { engine.setOscUnisonBlend(i, $0) }
+                            ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_unison_blend")
+                            Text(percentLabel(engine.oscUnisonBlend[i]))
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundColor(VitalColors.accent)
+                        }
                         VitalKnob(label: "ST SPREAD", value: Binding(
                             get: { engine.oscStereoSpread[i] },
                             set: { engine.setOscStereoSpread(i, $0) }
-                        ), size: 34, color: VitalColors.accent)
+                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_stereo_spread")
                         VitalKnob(label: "DET RANGE", value: Binding(
                             get: { engine.oscDetuneRange[i] / 48 },
                             set: { engine.setOscDetuneRange(i, $0 * 48) }
-                        ), size: 34, color: VitalColors.accent)
+                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_range")
                         stackStylePicker(i)
                     }
                     .padding(12)
@@ -1751,6 +2068,7 @@ struct ContentView: View {
             }
         }
         .background(VitalColors.background.ignoresSafeArea())
+        .environment(\.vitalModEngine, engine)
         .onAppear { engine.start() }
         .sheet(isPresented: $showPresetSheet) {
             PresetSheet(manager: presetManager, engine: engine)
@@ -1860,7 +2178,7 @@ struct ContentView: View {
                 VitalKnob(label: "", value: Binding(
                     get: { engine.masterVolume },
                     set: { engine.setMasterVolume($0) }
-                ), size: 28, color: VitalColors.modTeal)
+                ), size: 28, color: VitalColors.modTeal, modDestination: "volume")
             }
             .padding(.trailing, 10).padding(.leading, 6)
         }
@@ -1941,9 +2259,15 @@ struct ContentView: View {
                         get: { engine.macro[safe: i] ?? 0 },
                         set: { engine.setMacro(i, $0) }
                     ), size: 34, color: VitalColors.modTeal)
-                    Text("\(i + 1)")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(VitalColors.labelText)
+                    Text("MACRO \(i + 1)")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundColor(VitalColors.bodyText)
+                        .fixedSize()
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(VitalColors.bodyHeading)
+                        .cornerRadius(2)
+                        .contentShape(Rectangle())
+                        .modSourceDrag("macro_control_\(i + 1)")
                 }
             }
 
@@ -2013,6 +2337,16 @@ struct ContentView: View {
         }
     }
 
+    // Built outside oscSection to keep its type-checking light.
+    private func unisonBlendBinding(_ i: Int) -> Binding<Float> {
+        Binding(get: { engine.oscUnisonBlend[i] }, set: { engine.setOscUnisonBlend(i, $0) })
+    }
+
+    private var osc3DirectOutBinding: Binding<Bool> {
+        Binding(get: { engine.osc3Destination == VitalAudioEngine.directOutDestination },
+                set: { engine.setOsc3DirectOut($0) })
+    }
+
     private func oscSection(_ n: Int) -> some View {
         switch n {
         case 2:
@@ -2038,7 +2372,8 @@ struct ContentView: View {
                 onWavetableLoaded: { engine.loadWavetable(from: $0, oscillatorIndex: 1) },
                 tuneValue: engine.oscTune[1],
                 onTuneChanged: { engine.setOscTune(1, $0) },
-                onEditWavetable: { editingOscillator = 1 }
+                onEditWavetable: { editingOscillator = 1 },
+                unisonBlend: unisonBlendBinding(1)
             ))
         case 3:
             return AnyView(OscillatorSection(
@@ -2063,7 +2398,9 @@ struct ContentView: View {
                 onWavetableLoaded: { engine.loadWavetable(from: $0, oscillatorIndex: 2) },
                 tuneValue: engine.oscTune[2],
                 onTuneChanged: { engine.setOscTune(2, $0) },
-                onEditWavetable: { editingOscillator = 2 }
+                onEditWavetable: { editingOscillator = 2 },
+                unisonBlend: unisonBlendBinding(2),
+                directOut: osc3DirectOutBinding
             ))
         default:
             return AnyView(OscillatorSection(
@@ -2088,7 +2425,8 @@ struct ContentView: View {
                 onWavetableLoaded: { engine.loadWavetable(from: $0, oscillatorIndex: 0) },
                 tuneValue: engine.oscTune[0],
                 onTuneChanged: { engine.setOscTune(0, $0) },
-                onEditWavetable: { editingOscillator = 0 }
+                onEditWavetable: { editingOscillator = 0 },
+                unisonBlend: unisonBlendBinding(0)
             ))
         }
     }
@@ -2179,10 +2517,10 @@ struct EffectsExtraPanel: View {
             HStack(spacing: 14) {
                 VitalKnob(label: "FLG FREQ", value: Binding(
                     get: { engine.flangerFrequency }, set: { engine.setFlangerFrequency($0) }
-                ), size: 34, color: VitalColors.fxFlanger)
+                ), size: 34, color: VitalColors.fxFlanger, modDestination: "flanger_frequency")
                 VitalKnob(label: "PHS FREQ", value: Binding(
                     get: { engine.phaserFrequency }, set: { engine.setPhaserFrequency($0) }
-                ), size: 34, color: VitalColors.fxPhaser)
+                ), size: 34, color: VitalColors.fxPhaser, modDestination: "phaser_frequency")
             }
             .padding(8)
         }
@@ -2207,13 +2545,13 @@ struct EffectsExtraPanel: View {
                 }
                 VitalKnob(label: "CUTOFF", value: Binding(
                     get: { engine.distortionFilterCutoff }, set: { engine.setDistortionFilterCutoff($0) }
-                ), size: 34, color: VitalColors.fxDistortion)
+                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_cutoff")
                 VitalKnob(label: "RES", value: Binding(
                     get: { engine.distortionFilterResonance }, set: { engine.setDistortionFilterResonance($0) }
-                ), size: 34, color: VitalColors.fxDistortion)
+                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_resonance")
                 VitalKnob(label: "BLEND", value: Binding(
                     get: { engine.distortionFilterBlend }, set: { engine.setDistortionFilterBlend($0) }
-                ), size: 34, color: VitalColors.fxDistortion)
+                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_blend")
             }
             .padding(8)
             .opacity(engine.distortionFilterOrder == 0 ? 0.55 : 1)
