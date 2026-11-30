@@ -220,6 +220,47 @@ final class VitalAUViewModel: ObservableObject {
 
     @Published var effectChainOrder: [Int] = Array(0..<9)
 
+    // MARK: Oscillator extras (standalone parity)
+    /// TUNE knob 0…1 → osc_N_tune −1…1
+    @Published var oscTune: [Float] = [0.5, 0.5, 0.5]
+    @Published var oscUnisonBlend: [Float] = [0.8, 0.8, 0.8]
+    @Published var oscStereoSpread: [Float] = [1, 1, 1]
+    /// Raw semitones 0…48
+    @Published var oscDetuneRange: [Float] = [2, 2, 2]
+    @Published var oscStackStyle: [Int] = [0, 0, 0]
+    private var osc3DestinationBeforeDirectOut = 0
+
+    static let directOutDestination = 4
+    static let stackStyleNames = [
+        "UNISON", "DROP 12", "DROP 24", "OCT", "2x OCT",
+        "POWER", "2x PWR", "MAJOR", "MINOR", "HARM", "ODD"
+    ]
+
+    // MARK: Filter keytrack (0…1 → −1…1)
+    @Published var filter1Keytrack: Float = 0.5
+    @Published var filter2Keytrack: Float = 0.5
+
+    // MARK: Tempo / extra FX
+    static let tempoNames = [
+        "FRZ", "32/1", "16/1", "8/1", "4/1", "2/1", "1/1",
+        "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"
+    ]
+    static let distortionFilterOrderNames = ["OFF", "PRE", "POST"]
+    @Published var lfoTempos: [Int] = Array(repeating: 7, count: 8)
+    @Published var delayTempo = 9
+    @Published var delayAuxTempo = 9
+    /// Normalised 0…1 → Vital −5…2
+    @Published var flangerFrequency: Float = 1.0
+    @Published var phaserFrequency: Float = 2.0 / 7.0
+    @Published var distortionFilterOrder = 0
+    /// Normalised 0…1 → 8…136
+    @Published var distortionFilterCutoff: Float = 0.5625
+    @Published var distortionFilterResonance: Float = 0.5
+    /// Normalised 0…1 → 0…2
+    @Published var distortionFilterBlend: Float = 0
+    /// 0 = 1×, 1 = 2×, 2 = 4×, 3 = 8×
+    @Published var oversampling = 1
+
     // MARK: Voice / Master
     @Published var legato = false
     @Published var glide: Float = 0
@@ -439,10 +480,308 @@ final class VitalAUViewModel: ObservableObject {
         osc1Phase = tree(64); osc2Phase = tree(65); osc3Phase = tree(66)
         sampleOn = tree(67) > 0.5; sampleLevel = tree(68)
         filter1Blend = tree(69); filter2Blend = tree(70)
+        // Must run before refreshModulations(): FM mode decides how matrix amounts are shown.
+        loadOverflowFromEngine()
         refreshModulations()
         refreshSampleDisplay()
     }
 
+
+    /// True once the host has allocated render resources (the DSP wrapper exists).
+    private var engineIsReady: Bool { !au.modulationSourceNames().isEmpty }
+
+    /// Reads back every parameter that is not in the AUParameterTree, so the editor
+    /// shows the real engine values after reopening the window or loading a .vital.
+    private func loadOverflowFromEngine() {
+        guard engineIsReady else { return }
+        func g(_ name: String) -> Float { au.getEngineParameter(name) }
+        func i(_ name: String) -> Int { Int(g(name).rounded()) }
+        func b(_ name: String) -> Bool { g(name) > 0.5 }
+        func unit(_ v: Float) -> Float { min(1, max(0, v)) }
+
+        // Oscillators
+        osc1SpectralMorphType = i("osc_1_spectral_morph_type")
+        osc2SpectralMorphType = i("osc_2_spectral_morph_type")
+        osc3SpectralMorphType = i("osc_3_spectral_morph_type")
+        osc1SpectralMorphAmount = g("osc_1_spectral_morph_amount")
+        osc2SpectralMorphAmount = g("osc_2_spectral_morph_amount")
+        osc3SpectralMorphAmount = g("osc_3_spectral_morph_amount")
+        // Type first, then amount (the FM curve depends on the type).
+        osc1DistortionType = i("osc_1_distortion_type")
+        osc2DistortionType = i("osc_2_distortion_type")
+        osc3DistortionType = i("osc_3_distortion_type")
+        osc1DistortionAmount = unit(uiDistortionValue(g("osc_1_distortion_amount"), osc: 1))
+        osc2DistortionAmount = unit(uiDistortionValue(g("osc_2_distortion_amount"), osc: 2))
+        osc3DistortionAmount = unit(uiDistortionValue(g("osc_3_distortion_amount"), osc: 3))
+        osc1DetunePower = unit((g("osc_1_detune_power") + 5) / 10)
+        osc2DetunePower = unit((g("osc_2_detune_power") + 5) / 10)
+        osc3DetunePower = unit((g("osc_3_detune_power") + 5) / 10)
+        osc1RandomPhase = g("osc_1_random_phase")
+        osc2RandomPhase = g("osc_2_random_phase")
+        osc3RandomPhase = g("osc_3_random_phase")
+        osc1Destination = i("osc_1_destination")
+        osc2Destination = i("osc_2_destination")
+        osc3Destination = i("osc_3_destination")
+        for n in 0..<3 {
+            let p = "osc_\(n + 1)_"
+            oscTune[n] = unit((g(p + "tune") + 1) / 2)
+            oscUnisonBlend[n] = unit(g(p + "unison_blend"))
+            oscStereoSpread[n] = unit(g(p + "stereo_spread"))
+            oscDetuneRange[n] = min(48, max(0, g(p + "detune_range")))
+            oscStackStyle[n] = min(max(i(p + "stack_style"), 0), Self.stackStyleNames.count - 1)
+        }
+
+        // Sample
+        samplePan = unit((g("sample_pan") + 1) / 2)
+        sampleTranspose = g("sample_transpose")
+        sampleLoop = b("sample_loop")
+        sampleBounce = b("sample_bounce")
+        sampleKeytrack = b("sample_keytrack")
+
+        // Filters
+        filter1On = b("filter_1_on")
+        filter2On = b("filter_2_on")
+        filter1Style = i("filter_1_style")
+        filter2Style = i("filter_2_style")
+        filter1Keytrack = unit((g("filter_1_keytrack") + 1) / 2)
+        filter2Keytrack = unit((g("filter_2_keytrack") + 1) / 2)
+
+        // Envelopes
+        env1Hold = g("env_1_hold"); env2Hold = g("env_2_hold")
+        env3Attack = g("env_3_attack"); env3Hold = g("env_3_hold"); env3Decay = g("env_3_decay")
+        env3Sustain = g("env_3_sustain"); env3Release = g("env_3_release")
+        env4Attack = g("env_4_attack"); env4Hold = g("env_4_hold"); env4Decay = g("env_4_decay")
+        env4Sustain = g("env_4_sustain"); env4Release = g("env_4_release")
+        env5Attack = g("env_5_attack"); env5Hold = g("env_5_hold"); env5Decay = g("env_5_decay")
+        env5Sustain = g("env_5_sustain"); env5Release = g("env_5_release")
+        env6Attack = g("env_6_attack"); env6Hold = g("env_6_hold"); env6Decay = g("env_6_decay")
+        env6Sustain = g("env_6_sustain"); env6Release = g("env_6_release")
+
+        // LFO / Random
+        for n in 0..<8 {
+            lfoPhases[n] = g("lfo_\(n + 1)_phase")
+            lfoSyncs[n] = i("lfo_\(n + 1)_sync")
+            lfoTempos[n] = min(max(i("lfo_\(n + 1)_tempo"), 0), Self.tempoNames.count - 1)
+        }
+        for n in 0..<4 {
+            randomStyle[n] = i("random_\(n + 1)_style")
+            randomRate[n] = unit((g("random_\(n + 1)_frequency") + 7) / 16)
+        }
+
+        // Effects
+        chorusOn = b("chorus_on")
+        chorusFeedback = unit((g("chorus_feedback") + 0.95) / 1.9)
+        chorusModDepth = g("chorus_mod_depth")
+        chorusFrequency = unit((g("chorus_frequency") + 6) / 9)
+        compressorOn = b("compressor_on")
+        compressorMix = g("compressor_mix")
+        compressorAttack = g("compressor_attack")
+        compressorRelease = g("compressor_release")
+        delayOn = b("delay_on")
+        delayFeedback = unit((g("delay_feedback") + 1) / 2)
+        delayFrequency = unit((g("delay_frequency") + 2) / 11)
+        delayTempo = min(max(i("delay_tempo"), 0), Self.tempoNames.count - 1)
+        delayAuxTempo = min(max(i("delay_aux_tempo"), 0), Self.tempoNames.count - 1)
+        distortionOn = b("distortion_on")
+        distortionDrive = unit((g("distortion_drive") + 30) / 60)
+        distortionType = i("distortion_type")
+        distortionFilterOrder = min(max(i("distortion_filter_order"), 0), 2)
+        distortionFilterCutoff = unit((g("distortion_filter_cutoff") - 8) / 128)
+        distortionFilterResonance = unit(g("distortion_filter_resonance"))
+        distortionFilterBlend = unit(g("distortion_filter_blend") / 2)
+        equalizerOn = b("eq_on")
+        equalizerLowGain = g("eq_low_gain")
+        equalizerMidGain = g("eq_band_gain")
+        equalizerHighGain = g("eq_high_gain")
+        filterFxOn = b("filter_fx_on")
+        filterFxCutoff = g("filter_fx_cutoff")
+        filterFxResonance = g("filter_fx_resonance")
+        flangerOn = b("flanger_on")
+        flangerDryWet = g("flanger_dry_wet")
+        flangerFeedback = unit((g("flanger_feedback") + 1) / 2)
+        flangerCenter = g("flanger_center")
+        flangerModDepth = g("flanger_mod_depth")
+        flangerFrequency = unit((g("flanger_frequency") + 5) / 7)
+        phaserOn = b("phaser_on")
+        phaserDryWet = g("phaser_dry_wet")
+        phaserFeedback = g("phaser_feedback")
+        phaserCenter = g("phaser_center")
+        phaserModDepth = unit(g("phaser_mod_depth") / 48)
+        phaserFrequency = unit((g("phaser_frequency") + 5) / 7)
+        reverbOn = b("reverb_on")
+        reverbSize = g("reverb_size")
+        reverbDecay = unit((g("reverb_decay_time") + 6) / 12)
+        reverbChorusAmount = g("reverb_chorus_amount")
+        loadEffectChainOrder()
+
+        // Voice
+        if !legato { polyphony = min(max(i("polyphony"), 1), 32) }
+        pitchBendRange = g("pitch_bend_range")
+        oversampling = min(max(i("oversampling"), 0), 3)
+    }
+
+    /// Called when the editor appears: the engine may not have existed at init time.
+    func syncFromEngine() {
+        loadFromAU()
+        for n in 0..<3 { refreshDisplayFrames(oscillatorIndex: n) }
+    }
+
+    // MARK: Serum FM curve
+
+    /// Distortion types 7, 8 and 9 are the FM modes.
+    static let fmDistortionTypes: Set<Int> = [7, 8, 9]
+    static let serumFMScale: Float = 0.70
+
+    /// Exact Serum curve: sign(u) * |u|^2 * 0.70
+    static func serumFMCurve(_ u: Float) -> Float {
+        let sign: Float = u > 0 ? 1 : (u < 0 ? -1 : 0)
+        return sign * pow(abs(u), 2.0) * serumFMScale
+    }
+
+    /// Inverse of the curve, used to place knobs and sliders from engine values.
+    static func serumFMInverse(_ e: Float) -> Float {
+        let sign: Float = e > 0 ? 1 : (e < 0 ? -1 : 0)
+        return sign * min(1, sqrt(abs(e) / serumFMScale))
+    }
+
+    private func distortionTypeFor(osc: Int) -> Int {
+        switch osc {
+        case 2: return osc2DistortionType
+        case 3: return osc3DistortionType
+        default: return osc1DistortionType
+        }
+    }
+
+    private func isFMMode(osc: Int) -> Bool {
+        Self.fmDistortionTypes.contains(distortionTypeFor(osc: osc))
+    }
+
+    private func engineDistortionValue(_ u: Float, osc: Int) -> Float {
+        isFMMode(osc: osc) ? Self.serumFMCurve(u) : u
+    }
+
+    private func uiDistortionValue(_ e: Float, osc: Int) -> Float {
+        isFMMode(osc: osc) ? Self.serumFMInverse(e) : e
+    }
+
+    /// 1…3 when the destination is an oscillator distortion amount.
+    private func distortionOsc(for destination: String) -> Int? {
+        (1...3).first { destination == "osc_\($0)_distortion_amount" }
+    }
+
+    private func engineModAmount(_ ui: Float, destination: String) -> Float {
+        guard let osc = distortionOsc(for: destination) else { return ui }
+        return engineDistortionValue(ui, osc: osc)
+    }
+
+    private func uiModAmount(_ engineValue: Float, destination: String) -> Float {
+        guard let osc = distortionOsc(for: destination) else { return engineValue }
+        return uiDistortionValue(engineValue, osc: osc)
+    }
+
+    /// Changes the distortion type and, when FM mode is entered or left, rewrites the
+    /// knob and matrix amounts so the on-screen positions stay where they are.
+    private func applyDistortionType(osc: Int, _ v: Int) {
+        let type = min(max(v, 0), 12)
+        let wasFM = isFMMode(osc: osc)
+        let destination = "osc_\(osc)_distortion_amount"
+        let affected = modConnections.filter { $0.destination == destination }
+        switch osc {
+        case 2: osc2DistortionType = type
+        case 3: osc3DistortionType = type
+        default: osc1DistortionType = type
+        }
+        eng("osc_\(osc)_distortion_type", Float(type))
+        guard wasFM != isFMMode(osc: osc) else { return }
+        let u: Float
+        switch osc {
+        case 2: u = osc2DistortionAmount
+        case 3: u = osc3DistortionAmount
+        default: u = osc1DistortionAmount
+        }
+        eng(destination, engineDistortionValue(u, osc: osc))
+        for c in affected {
+            au.setModulationAmount(engineModAmount(c.amount, destination: destination),
+                                   source: c.source, destination: destination)
+        }
+    }
+
+    // MARK: Oscillator extras
+
+    func setOscTune(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscTune[i] = v; eng("osc_\(i + 1)_tune", v * 2 - 1)
+    }
+    func setOscUnisonBlend(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscUnisonBlend[i] = v; eng("osc_\(i + 1)_unison_blend", v)
+    }
+    func setOscStereoSpread(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscStereoSpread[i] = v; eng("osc_\(i + 1)_stereo_spread", v)
+    }
+    func setOscDetuneRange(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscDetuneRange[i] = min(48, max(0, v)); eng("osc_\(i + 1)_detune_range", oscDetuneRange[i])
+    }
+    func setOscStackStyle(_ i: Int, _ v: Int) {
+        guard (0..<3).contains(i) else { return }
+        oscStackStyle[i] = min(max(v, 0), Self.stackStyleNames.count - 1)
+        eng("osc_\(i + 1)_stack_style", Float(oscStackStyle[i]))
+    }
+    func setOsc3DirectOut(_ on: Bool) {
+        if on {
+            if osc3Destination != Self.directOutDestination {
+                osc3DestinationBeforeDirectOut = osc3Destination
+            }
+            setOsc3Destination(Self.directOutDestination)
+        } else {
+            setOsc3Destination(osc3DestinationBeforeDirectOut)
+        }
+    }
+
+    // MARK: Filter keytrack / tempo / extra FX
+
+    func setFilter1Keytrack(_ v: Float) { filter1Keytrack = v; eng("filter_1_keytrack", v * 2 - 1) }
+    func setFilter2Keytrack(_ v: Float) { filter2Keytrack = v; eng("filter_2_keytrack", v * 2 - 1) }
+
+    func setLfoTempo(_ index: Int, _ v: Int) {
+        guard (0..<8).contains(index) else { return }
+        lfoTempos[index] = min(max(v, 0), Self.tempoNames.count - 1)
+        eng("lfo_\(index + 1)_tempo", Float(lfoTempos[index]))
+    }
+    // Vital limits both delay tempos to 4…12.
+    func setDelayTempo(_ v: Int) {
+        delayTempo = min(max(v, 4), 12)
+        eng("delay_sync", 1); eng("delay_tempo", Float(delayTempo))
+    }
+    func setDelayAuxTempo(_ v: Int) {
+        delayAuxTempo = min(max(v, 4), 12)
+        eng("delay_aux_sync", 1); eng("delay_aux_tempo", Float(delayAuxTempo))
+    }
+    // Free-running mode so the frequency knob is audible.
+    func setFlangerFrequency(_ v: Float) {
+        flangerFrequency = v; eng("flanger_sync", 0); eng("flanger_frequency", -5 + 7 * v)
+    }
+    func setPhaserFrequency(_ v: Float) {
+        phaserFrequency = v; eng("phaser_sync", 0); eng("phaser_frequency", -5 + 7 * v)
+    }
+    func setDistortionFilterOrder(_ v: Int) {
+        distortionFilterOrder = min(max(v, 0), 2)
+        eng("distortion_filter_order", Float(distortionFilterOrder))
+    }
+    func setDistortionFilterCutoff(_ v: Float) {
+        distortionFilterCutoff = v; eng("distortion_filter_cutoff", 8 + 128 * v)
+    }
+    func setDistortionFilterResonance(_ v: Float) {
+        distortionFilterResonance = v; eng("distortion_filter_resonance", v)
+    }
+    func setDistortionFilterBlend(_ v: Float) {
+        distortionFilterBlend = v; eng("distortion_filter_blend", v * 2)
+    }
+    func setOversampling(_ v: Int) {
+        oversampling = min(max(v, 0), 3); eng("oversampling", Float(oversampling))
+    }
 
     func setOsc1On(_ v: Bool) { osc1On = v; set(0, v ? 1 : 0) }
     func setOsc1Level(_ v: Float) { osc1Level = v; set(1, v) }
@@ -474,12 +813,10 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc1SpectralMorphAmount(_ v: Float) {
         osc1SpectralMorphAmount = v; eng("osc_1_spectral_morph_amount", v)
     }
-    func setOsc1DistortionType(_ v: Int) {
-        osc1DistortionType = min(max(v, 0), 12)
-        eng("osc_1_distortion_type", Float(osc1DistortionType))
-    }
+    func setOsc1DistortionType(_ v: Int) { applyDistortionType(osc: 1, v) }
     func setOsc1DistortionAmount(_ v: Float) {
-        osc1DistortionAmount = v; eng("osc_1_distortion_amount", v)
+        osc1DistortionAmount = v
+        eng("osc_1_distortion_amount", engineDistortionValue(v, osc: 1))
     }
     func setOsc1Destination(_ v: Int) {
         osc1Destination = v
@@ -523,12 +860,10 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc2SpectralMorphAmount(_ v: Float) {
         osc2SpectralMorphAmount = v; eng("osc_2_spectral_morph_amount", v)
     }
-    func setOsc2DistortionType(_ v: Int) {
-        osc2DistortionType = min(max(v, 0), 12)
-        eng("osc_2_distortion_type", Float(osc2DistortionType))
-    }
+    func setOsc2DistortionType(_ v: Int) { applyDistortionType(osc: 2, v) }
     func setOsc2DistortionAmount(_ v: Float) {
-        osc2DistortionAmount = v; eng("osc_2_distortion_amount", v)
+        osc2DistortionAmount = v
+        eng("osc_2_distortion_amount", engineDistortionValue(v, osc: 2))
     }
     func setOsc2Destination(_ v: Int) {
         osc2Destination = v
@@ -572,12 +907,10 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc3SpectralMorphAmount(_ v: Float) {
         osc3SpectralMorphAmount = v; eng("osc_3_spectral_morph_amount", v)
     }
-    func setOsc3DistortionType(_ v: Int) {
-        osc3DistortionType = min(max(v, 0), 12)
-        eng("osc_3_distortion_type", Float(osc3DistortionType))
-    }
+    func setOsc3DistortionType(_ v: Int) { applyDistortionType(osc: 3, v) }
     func setOsc3DistortionAmount(_ v: Float) {
-        osc3DistortionAmount = v; eng("osc_3_distortion_amount", v)
+        osc3DistortionAmount = v
+        eng("osc_3_distortion_amount", engineDistortionValue(v, osc: 3))
     }
     func setOsc3Destination(_ v: Int) {
         osc3Destination = v
@@ -679,7 +1012,9 @@ final class VitalAUViewModel: ObservableObject {
         lfoAmounts[index] = v
         if index == 0 { lfo1Amount = v; set(43, v) }
         let ti = min(lfoTargets[index], Self.lfoTargets.count - 1)
+        ensureConnected(source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti])
         au.setModulationAmount(v, source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti])
+        refreshModulations()
     }
     func setLfoTarget(_ index: Int, _ t: Int) {
         guard (0..<8).contains(index) else { return }
@@ -688,7 +1023,9 @@ final class VitalAUViewModel: ObservableObject {
         lfoTargets[index] = t
         if index == 0 { lfo1Target = t; set(44, Float(t)) }
         let newTi = min(t, Self.lfoTargets.count - 1)
+        ensureConnected(source: "lfo_\(index + 1)", destination: Self.lfoTargets[newTi])
         au.setModulationAmount(lfoAmounts[index], source: "lfo_\(index + 1)", destination: Self.lfoTargets[newTi])
+        refreshModulations()
     }
     func setLfo1Rate(_ v: Float) { setLfoRate(0, v) }
     func setLfo1Amount(_ v: Float) { setLfoAmount(0, v) }
@@ -842,16 +1179,66 @@ final class VitalAUViewModel: ObservableObject {
     @Published var modulationSources: [String] = []
     @Published var modulationDestinations: [String] = []
 
+    /// Rows the user created or touched stay visible even when their amount is 0.
+    private var pinnedModulations: Set<String> = []
+
+    private func modKey(_ source: String, _ destination: String) -> String {
+        source + ">" + destination
+    }
+
+    private func ensureConnected(source: String, destination: String) {
+        let exists = au.listModulations().contains {
+            ($0["source"] as? String) == source && ($0["destination"] as? String) == destination
+        }
+        if !exists {
+            _ = au.connectModulation(source, to: destination, amount: 0)
+        }
+    }
+
+    /// `amount` is the on-screen value; the engine receives the Serum curve in FM mode.
     func addModulation(source: String, destination: String, amount: Float) {
-        _ = au.connectModulation(source, to: destination, amount: amount)
+        pinnedModulations.insert(modKey(source, destination))
+        ensureConnected(source: source, destination: destination)
+        au.setModulationAmount(engineModAmount(amount, destination: destination),
+                               source: source, destination: destination)
         refreshModulations()
     }
     func updateModulation(source: String, destination: String, amount: Float) {
-        au.setModulationAmount(amount, source: source, destination: destination)
+        let ui = min(1, max(-1, amount))
+        pinnedModulations.insert(modKey(source, destination))
+        au.setModulationAmount(engineModAmount(ui, destination: destination),
+                               source: source, destination: destination)
         if let idx = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[idx].amount = amount
+            modConnections[idx].amount = ui
         } else { refreshModulations() }
+        // Keep the LFO panel AMT knob in step with its matrix row.
+        for n in 0..<8 where source == "lfo_\(n + 1)" {
+            let ti = min(lfoTargets[n], Self.lfoTargets.count - 1)
+            if Self.lfoTargets[ti] == destination { lfoAmounts[n] = max(0, ui) }
+        }
     }
+
+    // MARK: Drag & drop / knob rings
+
+    func modulations(to destination: String) -> [ModConnection] {
+        modConnections.filter { $0.destination == destination }
+    }
+
+    func assignModulation(source: String, destination: String) {
+        if modConnections.contains(where: { $0.source == source && $0.destination == destination && $0.amount != 0 }) {
+            return
+        }
+        addModulation(source: source, destination: destination, amount: 0.5)
+    }
+
+    func setRingModulation(source: String, destination: String, amount: Float) {
+        updateModulation(source: source, destination: destination, amount: amount)
+    }
+
+    func removeRingModulation(source: String, destination: String) {
+        removeModulation(source: source, destination: destination)
+    }
+
     func setModulationBipolar(source: String, destination: String, _ v: Bool) {
         au.setModulationBipolar(v, source: source, destination: destination)
         if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
@@ -878,7 +1265,18 @@ final class VitalAUViewModel: ObservableObject {
     }
     func removeModulation(source: String, destination: String) {
         au.disconnectModulation(source, from: destination)
+        pinnedModulations.remove(modKey(source, destination))
         modConnections.removeAll { $0.source == source && $0.destination == destination }
+        // The AU pre-connects every LFO to every LFO-panel target at 0 (host automation
+        // of LFO 1 relies on it), so restore that silent slot.
+        for n in 0..<8 where source == "lfo_\(n + 1)" && Self.lfoTargets.contains(destination) {
+            _ = au.connectModulation(source, to: destination, amount: 0)
+            let ti = min(lfoTargets[n], Self.lfoTargets.count - 1)
+            if Self.lfoTargets[ti] == destination {
+                lfoAmounts[n] = 0
+                if n == 0 { lfo1Amount = 0; set(43, 0) }
+            }
+        }
     }
     func refreshModulationLists() {
         let src = au.modulationSourceNames()
@@ -888,7 +1286,7 @@ final class VitalAUViewModel: ObservableObject {
     }
     func refreshModulations() {
         refreshModulationLists()
-        modConnections = au.listModulations().compactMap { dict -> ModConnection? in
+        let all = au.listModulations().compactMap { dict -> ModConnection? in
             guard let source = dict["source"] as? String,
                   let destination = dict["destination"] as? String else { return nil }
             let amount: Float
@@ -897,7 +1295,8 @@ final class VitalAUViewModel: ObservableObject {
             else if let n = dict["amount"] as? NSNumber { amount = n.floatValue }
             else { amount = 0 }
             return ModConnection(
-                source: source, destination: destination, amount: amount,
+                source: source, destination: destination,
+                amount: uiModAmount(amount, destination: destination),
                 bipolar: (dict["bipolar"] as? NSNumber)?.boolValue ?? false,
                 stereo: (dict["stereo"] as? NSNumber)?.boolValue ?? false,
                 bypass: (dict["bypass"] as? NSNumber)?.boolValue ?? false,
@@ -905,6 +1304,21 @@ final class VitalAUViewModel: ObservableObject {
                 index: (dict["index"] as? NSNumber)?.intValue ?? 0
             )
         }
+        // Only active rows: hide the silent pre-connected LFO slots.
+        modConnections = all.filter {
+            $0.amount != 0 || $0.bypass || pinnedModulations.contains(modKey($0.source, $0.destination))
+        }
+    }
+
+    /// INIT: remove user routings, keeping the AU's own default wiring.
+    private func clearUserModulations() {
+        pinnedModulations = []
+        for c in modConnections {
+            removeModulation(source: c.source, destination: c.destination)
+        }
+        _ = au.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0)
+        au.setModulationAmount(0.5, source: "mod_wheel", destination: "filter_1_cutoff")
+        au.setModulationBypass(false, source: "mod_wheel", destination: "filter_1_cutoff")
     }
 
     // MARK: MIDI / loading
@@ -917,6 +1331,7 @@ final class VitalAUViewModel: ObservableObject {
     func loadVitalPreset(from url: URL) {
         osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
         sampleDisplayFrames = []
+        pinnedModulations = []
         au.loadVitalPreset(from: url) { [weak self] name in
             guard let self else { return }
             self.loadFromAU()
@@ -930,6 +1345,7 @@ final class VitalAUViewModel: ObservableObject {
     }
 
     func resetToInit() {
+        clearUserModulations()
         au.resetToInit()
         au.setFilterOn(1, true); au.setFilterOn(2, true)
         filter1On = true; filter2On = true
@@ -961,6 +1377,17 @@ final class VitalAUViewModel: ObservableObject {
         setChorusOn(false); setCompressorOn(false); setEqualizerOn(false)
         setFilterFxOn(false); setFlangerOn(false); setPhaserOn(false)
         setPolyphony(16); setPitchBendRange(2)
+        for i in 0..<3 {
+            setOscTune(i, 0.5); setOscUnisonBlend(i, 0.8); setOscStereoSpread(i, 1)
+            setOscDetuneRange(i, 2); setOscStackStyle(i, 0)
+        }
+        setFilter1Keytrack(0.5); setFilter2Keytrack(0.5)
+        for i in 0..<8 { setLfoTempo(i, 7) }
+        setDelayTempo(9); setDelayAuxTempo(9)
+        setFlangerFrequency(1.0); setPhaserFrequency(2.0 / 7.0)
+        eng("flanger_sync", 1); eng("phaser_sync", 1)
+        setDistortionFilterOrder(0); setDistortionFilterCutoff(0.5625)
+        setDistortionFilterResonance(0.5); setDistortionFilterBlend(0)
         loadFromAU()
         currentPatch = "Init"
         refreshSampleDisplay()
@@ -1098,7 +1525,9 @@ struct VitalAUView: View {
             }
         }
         .background(VitalColors.background.ignoresSafeArea())
+        .environment(\.auModEngine, viewModel)
         .onAppear {
+            viewModel.syncFromEngine()
             viewModel.refreshSampleDisplay()
             viewModel.loadEffectChainOrder()
         }
@@ -1210,7 +1639,7 @@ struct VitalAUView: View {
                 VitalKnob(label: "", value: Binding(
                     get: { viewModel.masterVolume },
                     set: { viewModel.setMasterVolume($0) }
-                ), size: 28, color: VitalColors.modTeal)
+                ), size: 28, color: VitalColors.modTeal, modDestination: "volume")
             }
             .padding(.trailing, 10).padding(.leading, 6)
         }
@@ -1235,9 +1664,10 @@ struct VitalAUView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 5) {
                         if selectedTab == 1 {
-                            AUEffectsInterfaceView(engine: viewModel)
+                            effectsStack
                         } else if selectedTab == 2 {
-                            AUMatrixInterfaceView(engine: viewModel)
+                            AUModMatrixView(engine: viewModel)
+                                .frame(minHeight: 320)
                         } else {
                             tabContent
                         }
@@ -1248,11 +1678,11 @@ struct VitalAUView: View {
             } else {
                 Group {
                     if selectedTab == 1 {
-                        AUEffectsInterfaceView(engine: viewModel)
+                        effectsStack
                             .padding(5)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if selectedTab == 2 {
-                        AUMatrixInterfaceView(engine: viewModel)
+                        AUModMatrixView(engine: viewModel)
                             .padding(5)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
@@ -1291,9 +1721,15 @@ struct VitalAUView: View {
                         get: { (0..<viewModel.macro.count).contains(i) ? viewModel.macro[i] : 0 },
                         set: { viewModel.setMacro(i, $0) }
                     ), size: 34, color: VitalColors.modTeal)
-                    Text("\(i + 1)")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(VitalColors.labelText)
+                    Text("MACRO \(i + 1)")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundColor(VitalColors.bodyText)
+                        .fixedSize()
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(VitalColors.bodyHeading)
+                        .cornerRadius(2)
+                        .contentShape(Rectangle())
+                        .modSourceDrag("macro_control_\(i + 1)")
                 }
             }
 
@@ -1345,7 +1781,8 @@ struct VitalAUView: View {
                     resonance: Binding(get: { viewModel.filterResonance }, set: { viewModel.setFilterResonance($0) }),
                     drive: Binding(get: { viewModel.filterDrive }, set: { viewModel.setFilterDrive($0) }),
                     model: Binding(get: { viewModel.filterModel }, set: { viewModel.setFilterModel($0) }),
-                    blend: Binding(get: { viewModel.filter1Blend }, set: { viewModel.setFilter1Blend($0) })
+                    blend: Binding(get: { viewModel.filter1Blend }, set: { viewModel.setFilter1Blend($0) }),
+                    keytrack: Binding(get: { viewModel.filter1Keytrack }, set: { viewModel.setFilter1Keytrack($0) })
                 )
                 FilterSection(
                     filterNumber: 2, accentColor: VitalColors.warmOrange,
@@ -1355,10 +1792,21 @@ struct VitalAUView: View {
                     resonance: Binding(get: { viewModel.filter2Resonance }, set: { viewModel.setFilter2Resonance($0) }),
                     drive: Binding(get: { viewModel.filter2Drive }, set: { viewModel.setFilter2Drive($0) }),
                     model: Binding(get: { viewModel.filter2Model }, set: { viewModel.setFilter2Model($0) }),
-                    blend: Binding(get: { viewModel.filter2Blend }, set: { viewModel.setFilter2Blend($0) })
+                    blend: Binding(get: { viewModel.filter2Blend }, set: { viewModel.setFilter2Blend($0) }),
+                    keytrack: Binding(get: { viewModel.filter2Keytrack }, set: { viewModel.setFilter2Keytrack($0) })
                 )
             }
         }
+    }
+
+    // Built outside oscSection to keep its type-checking light.
+    private func unisonBlendBinding(_ i: Int) -> Binding<Float> {
+        Binding(get: { viewModel.oscUnisonBlend[i] }, set: { viewModel.setOscUnisonBlend(i, $0) })
+    }
+
+    private var osc3DirectOutBinding: Binding<Bool> {
+        Binding(get: { viewModel.osc3Destination == VitalAUViewModel.directOutDestination },
+                set: { viewModel.setOsc3DirectOut($0) })
     }
 
     private func oscSection(_ n: Int) -> some View {
@@ -1371,8 +1819,7 @@ struct VitalAUView: View {
                 waveFrame: Binding(get: { viewModel.osc2WaveFrame }, set: { viewModel.setOsc2WaveFrame($0) }),
                 level: Binding(get: { viewModel.osc2Level }, set: { viewModel.setOsc2Level($0) }),
                 pan: Binding(get: { viewModel.osc2Pan }, set: { viewModel.setOsc2Pan($0) }),
-                transpose: Binding(get: { (viewModel.osc2Transpose + 48) / 96 },
-                                   set: { viewModel.setOsc2Transpose($0 * 96 - 48) }),
+                transpose: Binding(get: { viewModel.osc2Transpose }, set: { viewModel.setOsc2Transpose($0) }),
                 destination: Binding(get: { viewModel.osc2Destination }, set: { viewModel.setOsc2Destination($0) }),
                 unisonVoices: Binding(get: { viewModel.osc2UnisonVoices }, set: { viewModel.setOsc2UnisonVoices($0) }),
                 unisonDetune: Binding(get: { viewModel.osc2UnisonDetune }, set: { viewModel.setOsc2UnisonDetune($0) }),
@@ -1384,8 +1831,10 @@ struct VitalAUView: View {
                 displayFrames: viewModel.osc2DisplayFrames,
                 wavetableName: viewModel.osc2WavetableName,
                 onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 1) },
-                onTuneChanged: { viewModel.setEngineParameter("osc_2_tune", $0 * 2 - 1) },
-                onEditWavetable: { editingOscillator = 1 }
+                tuneValue: viewModel.oscTune[1],
+                onTuneChanged: { viewModel.setOscTune(1, $0) },
+                onEditWavetable: { editingOscillator = 1 },
+                unisonBlend: unisonBlendBinding(1)
             ))
         case 3:
             return AnyView(OscillatorSection(
@@ -1395,8 +1844,7 @@ struct VitalAUView: View {
                 waveFrame: Binding(get: { viewModel.osc3WaveFrame }, set: { viewModel.setOsc3WaveFrame($0) }),
                 level: Binding(get: { viewModel.osc3Level }, set: { viewModel.setOsc3Level($0) }),
                 pan: Binding(get: { viewModel.osc3Pan }, set: { viewModel.setOsc3Pan($0) }),
-                transpose: Binding(get: { (viewModel.osc3Transpose + 48) / 96 },
-                                   set: { viewModel.setOsc3Transpose($0 * 96 - 48) }),
+                transpose: Binding(get: { viewModel.osc3Transpose }, set: { viewModel.setOsc3Transpose($0) }),
                 destination: Binding(get: { viewModel.osc3Destination }, set: { viewModel.setOsc3Destination($0) }),
                 unisonVoices: Binding(get: { viewModel.osc3UnisonVoices }, set: { viewModel.setOsc3UnisonVoices($0) }),
                 unisonDetune: Binding(get: { viewModel.osc3UnisonDetune }, set: { viewModel.setOsc3UnisonDetune($0) }),
@@ -1408,8 +1856,11 @@ struct VitalAUView: View {
                 displayFrames: viewModel.osc3DisplayFrames,
                 wavetableName: viewModel.osc3WavetableName,
                 onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 2) },
-                onTuneChanged: { viewModel.setEngineParameter("osc_3_tune", $0 * 2 - 1) },
-                onEditWavetable: { editingOscillator = 2 }
+                tuneValue: viewModel.oscTune[2],
+                onTuneChanged: { viewModel.setOscTune(2, $0) },
+                onEditWavetable: { editingOscillator = 2 },
+                unisonBlend: unisonBlendBinding(2),
+                directOut: osc3DirectOutBinding
             ))
         default:
             return AnyView(OscillatorSection(
@@ -1419,8 +1870,7 @@ struct VitalAUView: View {
                 waveFrame: Binding(get: { viewModel.osc1WaveFrame }, set: { viewModel.setOsc1WaveFrame($0) }),
                 level: Binding(get: { viewModel.osc1Level }, set: { viewModel.setOsc1Level($0) }),
                 pan: Binding(get: { viewModel.osc1Pan }, set: { viewModel.setOsc1Pan($0) }),
-                transpose: Binding(get: { (viewModel.osc1Transpose + 48) / 96 },
-                                   set: { viewModel.setOsc1Transpose($0 * 96 - 48) }),
+                transpose: Binding(get: { viewModel.osc1Transpose }, set: { viewModel.setOsc1Transpose($0) }),
                 destination: Binding(get: { viewModel.osc1Destination }, set: { viewModel.setOsc1Destination($0) }),
                 unisonVoices: Binding(get: { viewModel.osc1UnisonVoices }, set: { viewModel.setOsc1UnisonVoices($0) }),
                 unisonDetune: Binding(get: { viewModel.osc1UnisonDetune }, set: { viewModel.setOsc1UnisonDetune($0) }),
@@ -1432,8 +1882,10 @@ struct VitalAUView: View {
                 displayFrames: viewModel.osc1DisplayFrames,
                 wavetableName: viewModel.osc1WavetableName,
                 onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 0) },
-                onTuneChanged: { viewModel.setEngineParameter("osc_1_tune", $0 * 2 - 1) },
-                onEditWavetable: { editingOscillator = 0 }
+                tuneValue: viewModel.oscTune[0],
+                onTuneChanged: { viewModel.setOscTune(0, $0) },
+                onEditWavetable: { editingOscillator = 0 },
+                unisonBlend: unisonBlendBinding(0)
             ))
         }
     }
@@ -1441,7 +1893,15 @@ struct VitalAUView: View {
     // MARK: EFFECTS
 
     private var effectsTab: some View {
-        AUEffectsInterfaceView(engine: viewModel)
+        effectsStack
+    }
+
+    /// Existing effects UI + the extra tempo / frequency / distortion-filter panel.
+    private var effectsStack: some View {
+        VStack(spacing: 5) {
+            AUEffectsInterfaceView(engine: viewModel)
+            AUEffectsExtraPanel(engine: viewModel)
+        }
     }
 
     private var keyboardHandle: some View {
@@ -1463,4 +1923,3 @@ struct VitalAUView: View {
         )
     }
 }
-
