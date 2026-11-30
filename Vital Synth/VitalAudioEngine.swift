@@ -18,6 +18,9 @@ struct ModConnection: Identifiable, Equatable {
     var bypass: Bool = false
     var power: Float = 0
     var index: Int = 0
+
+    /// Exact amount as a percentage ("5 %", "-57 %") for the MATRIX rows.
+    var amountPercentText: String { "\(Int((amount * 100).rounded())) %" }
 }
 
 @MainActor
@@ -89,6 +92,8 @@ final class VitalAudioEngine: ObservableObject {
     @Published var osc3DisplayFrames: [[Float]] = []
     @Published var osc3WavetableName: String = "Init"
     @Published var osc3FilterRoute: Int = 0
+    /// OSC 3 destination to restore when DIRECT OUT is switched off.
+    private var osc3DestinationBeforeDirect: Int?
 
     // MARK: Sample
     @Published var sampleOn: Bool = false
@@ -313,7 +318,58 @@ final class VitalAudioEngine: ObservableObject {
     @Published var filter2Keytrack: Float = 0.5
 
     // MARK: Modulation matrix
+    /// Rows shown in the MATRIX tab: amount != 0, or added / touched this session.
     @Published var modConnections: [ModConnection] = []
+    private var allModConnections: [ModConnection] = []   // every engine connection (UI amounts)
+    private var sessionModKeys: [String] = []             // added with ADD, oldest → newest
+    private var pinnedModKeys = Set<String>()             // touched by the user: stay listed at 0
+
+    // MARK: FM amount calibration (Serum 1:1)
+    /// Vital raw osc_N_distortion_amount that corresponds to 100 % of Serum's "FM from osc".
+    static let fmAmountMax: Float = 0.70
+    /// FM <- A (7), FM <- B (8), FM <- SMP (9). Use 7...8 to exclude the sampler.
+    static func distortionScale(forType type: Int) -> Float {
+        (7...9).contains(type) ? fmAmountMax : 1
+    }
+    private func distortionAmountScale(osc: Int) -> Float {
+        switch osc {
+        case 1:  return Self.distortionScale(forType: osc2DistortionType)
+        case 2:  return Self.distortionScale(forType: osc3DistortionType)
+        default: return Self.distortionScale(forType: osc1DistortionType)
+        }
+    }
+    /// UI-amount → engine-amount factor for a modulation destination (1 unless it is an FM AMT).
+    private func modulationScale(destination: String) -> Float {
+        for osc in 0..<3 where destination == "osc_\(osc + 1)_distortion_amount" {
+            return distortionAmountScale(osc: osc)
+        }
+        return 1
+    }
+    /// Snaps to whole percent when the FM calibration is active so "57 %" is exactly 0.57.
+    private func quantizedPercent(_ v: Float, scale: Float) -> Float {
+        scale == 1 ? v : (v * 100).rounded() / 100
+    }
+    /// Re-applies osc N's AMT and its matrix modulations after its distortion type changed.
+    private func reapplyDistortionCalibration(osc: Int) {
+        let scale = distortionAmountScale(osc: osc)
+        let dest = "osc_\(osc + 1)_distortion_amount"
+        let ui: Float
+        switch osc {
+        case 1:
+            osc2DistortionAmount = quantizedPercent(osc2DistortionAmount, scale: scale)
+            ui = osc2DistortionAmount
+        case 2:
+            osc3DistortionAmount = quantizedPercent(osc3DistortionAmount, scale: scale)
+            ui = osc3DistortionAmount
+        default:
+            osc1DistortionAmount = quantizedPercent(osc1DistortionAmount, scale: scale)
+            ui = osc1DistortionAmount
+        }
+        setParameter(dest, ui * scale)
+        for conn in allModConnections where conn.destination == dest {
+            wrapper?.setModulationAmount(conn.amount * scale, source: conn.source, destination: dest)
+        }
+    }
 
     // MARK: - Private
     private let engine    = AVAudioEngine()
@@ -469,10 +525,12 @@ final class VitalAudioEngine: ObservableObject {
     func setOsc1DistortionType(_ v: Int) {
         osc1DistortionType = min(max(v, 0), 12)
         setParameter("osc_1_distortion_type", Float(osc1DistortionType))
+        reapplyDistortionCalibration(osc: 0)
     }
     func setOsc1DistortionAmount(_ v: Float) {
-        osc1DistortionAmount = v
-        setParameter("osc_1_distortion_amount", v)
+        let scale = distortionAmountScale(osc: 0)
+        osc1DistortionAmount = quantizedPercent(v, scale: scale)
+        setParameter("osc_1_distortion_amount", osc1DistortionAmount * scale)
     }
     func setOsc1Destination(_ v: Int) {
         osc1Destination = v
@@ -532,10 +590,12 @@ final class VitalAudioEngine: ObservableObject {
     func setOsc2DistortionType(_ v: Int) {
         osc2DistortionType = min(max(v, 0), 12)
         setParameter("osc_2_distortion_type", Float(osc2DistortionType))
+        reapplyDistortionCalibration(osc: 1)
     }
     func setOsc2DistortionAmount(_ v: Float) {
-        osc2DistortionAmount = v
-        setParameter("osc_2_distortion_amount", v)
+        let scale = distortionAmountScale(osc: 1)
+        osc2DistortionAmount = quantizedPercent(v, scale: scale)
+        setParameter("osc_2_distortion_amount", osc2DistortionAmount * scale)
     }
     func setOsc2Destination(_ v: Int) {
         osc2Destination = v
@@ -595,10 +655,12 @@ final class VitalAudioEngine: ObservableObject {
     func setOsc3DistortionType(_ v: Int) {
         osc3DistortionType = min(max(v, 0), 12)
         setParameter("osc_3_distortion_type", Float(osc3DistortionType))
+        reapplyDistortionCalibration(osc: 2)
     }
     func setOsc3DistortionAmount(_ v: Float) {
-        osc3DistortionAmount = v
-        setParameter("osc_3_distortion_amount", v)
+        let scale = distortionAmountScale(osc: 2)
+        osc3DistortionAmount = quantizedPercent(v, scale: scale)
+        setParameter("osc_3_distortion_amount", osc3DistortionAmount * scale)
     }
     func setOsc3Destination(_ v: Int) {
         osc3Destination = v
@@ -606,6 +668,28 @@ final class VitalAudioEngine: ObservableObject {
         if v <= 2 {
             osc3FilterRoute = v
             applyOscRouting(3, route: v)
+        }
+    }
+
+    // MARK: - OSC 3 Direct Out
+
+    /// Vital destination index: 0=F1, 1=F2, 2=F1+2, 3=FX, 4=Direct Out.
+    static let directOutDestination = 4
+
+    /// DIRECT OUT: OSC 3 goes straight to the master (skips filters and the whole FX chain).
+    func setOsc3DirectOut(_ on: Bool) {
+        if on {
+            guard osc3Destination != Self.directOutDestination else { return }
+            osc3DestinationBeforeDirect = osc3Destination
+            setOsc3Destination(Self.directOutDestination)
+            setParameter("filter_1_osc3_input", 0)
+            setParameter("filter_2_osc3_input", 0)
+        } else {
+            guard osc3Destination == Self.directOutDestination else { return }
+            let previous = osc3DestinationBeforeDirect ?? osc3FilterRoute
+            osc3DestinationBeforeDirect = nil
+            applyOscRouting(3, route: osc3FilterRoute)
+            setOsc3Destination(previous == Self.directOutDestination ? 0 : previous)
         }
     }
 
@@ -777,7 +861,8 @@ final class VitalAudioEngine: ObservableObject {
         if index == 0 { lfo1Amount = v }
         let ti = min(lfoTargets[index], Self.lfoTargets.count - 1)
         let target = Self.lfoTargets[ti]
-        wrapper?.setModulationAmount(v, source: "lfo_\(index + 1)", destination: target)
+        routeLfo(index, to: target, amount: v)
+        syncStoredLfoAmount(index, destination: target, amount: v)
     }
 
     func setLfoTarget(_ index: Int, _ t: Int) {
@@ -785,11 +870,13 @@ final class VitalAudioEngine: ObservableObject {
         let oldTi = min(lfoTargets[index], Self.lfoTargets.count - 1)
         let oldTarget = Self.lfoTargets[oldTi]
         wrapper?.setModulationAmount(0, source: "lfo_\(index + 1)", destination: oldTarget)
+        syncStoredLfoAmount(index, destination: oldTarget, amount: 0)
         lfoTargets[index] = t
         if index == 0 { lfo1Target = t }
         let newTi = min(t, Self.lfoTargets.count - 1)
         let newTarget = Self.lfoTargets[newTi]
-        wrapper?.setModulationAmount(lfoAmounts[index], source: "lfo_\(index + 1)", destination: newTarget)
+        routeLfo(index, to: newTarget, amount: lfoAmounts[index])
+        syncStoredLfoAmount(index, destination: newTarget, amount: lfoAmounts[index])
     }
 
     func setLfo1Rate(_ v: Float)   { setLfoRate(0, v) }
@@ -1224,64 +1311,141 @@ final class VitalAudioEngine: ObservableObject {
     @Published var modulationSources: [String] = []
     @Published var modulationDestinations: [String] = []
 
+    // MARK: Matrix helpers
+
+    private func modKey(_ s: String, _ d: String) -> String { "\(s)|\(d)" }
+
+    /// MATRIX list = connections with amount != 0 or added/touched this session.
+    /// Rows added with ADD come first (newest on top), the rest keep the engine order.
+    private func publishVisibleModulations() {
+        let visible = allModConnections.filter {
+            $0.amount != 0
+                || sessionModKeys.contains(modKey($0.source, $0.destination))
+                || pinnedModKeys.contains(modKey($0.source, $0.destination))
+        }
+        var ordered: [ModConnection] = []
+        for k in sessionModKeys.reversed() {
+            if let c = visible.first(where: { modKey($0.source, $0.destination) == k }) {
+                ordered.append(c)
+            }
+        }
+        let used = Set(ordered.map { modKey($0.source, $0.destination) })
+        ordered += visible.filter { !used.contains(modKey($0.source, $0.destination)) }
+        modConnections = ordered
+    }
+
+    private func updateStored(source: String, destination: String, _ body: (inout ModConnection) -> Void) {
+        if let i = allModConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            body(&allModConnections[i])
+        }
+        if let j = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            body(&modConnections[j])
+        }
+    }
+
+    /// Connects (or updates) `source → destination` with a raw engine amount. If the engine's
+    /// 64 slots are full, a slot whose amount is 0 is disconnected and overwritten.
+    private func connectOrReuseSlot(source: String, destination: String,
+                                    rawAmount: Float) -> (ok: Bool, changed: Bool) {
+        guard let w = wrapper else { return (false, false) }
+        let existed = allModConnections.contains { $0.source == source && $0.destination == destination }
+        if w.connectModulation(source, to: destination, amount: rawAmount) { return (true, !existed) }
+
+        // Bank full (or invalid names). Re-read the engine's real amounts first.
+        refreshModulations()
+        guard modulationSources.contains(source), modulationDestinations.contains(destination) else {
+            return (false, false)
+        }
+        let free = allModConnections.filter { $0.amount == 0 }
+        let listed = { (c: ModConnection) -> Bool in
+            let k = self.modKey(c.source, c.destination)
+            return self.sessionModKeys.contains(k) || self.pinnedModKeys.contains(k)
+        }
+        guard let victim = free.first(where: { !listed($0) }) ?? free.first else { return (false, false) }
+
+        w.disconnectModulation(victim.source, from: victim.destination)
+        let vk = modKey(victim.source, victim.destination)
+        sessionModKeys.removeAll { $0 == vk }
+        pinnedModKeys.remove(vk)
+        let ok = w.connectModulation(source, to: destination, amount: rawAmount)
+        return (ok, ok)
+    }
+
+    /// LFO panel routing: updates the amount, creating the connection (reusing a free slot) if needed.
+    private func routeLfo(_ index: Int, to target: String, amount: Float) {
+        let source = "lfo_\(index + 1)"
+        wrapper?.setModulationAmount(amount, source: source, destination: target)
+        guard amount != 0 else { return }
+        let r = connectOrReuseSlot(source: source, destination: target, rawAmount: amount)
+        if r.changed { refreshModulations() }
+    }
+
+    // MARK: Matrix API (same signatures as before)
+
+    /// ADD: always succeeds while any slot has amount == 0; the new row is listed on top.
     func addModulation(source: String, destination: String, amount: Float) {
-        _ = wrapper?.connectModulation(source, to: destination, amount: amount)
+        let scale = modulationScale(destination: destination)
+        let ui = quantizedPercent(amount, scale: scale)
+        let r = connectOrReuseSlot(source: source, destination: destination, rawAmount: ui * scale)
+        if r.ok {
+            let k = modKey(source, destination)
+            sessionModKeys.removeAll { $0 == k }
+            sessionModKeys.append(k)
+        }
         refreshModulations()
     }
 
     func updateModulation(id: UUID, amount: Float) {
-        guard let idx = modConnections.firstIndex(where: { $0.id == id }) else { return }
-        let conn = modConnections[idx]
-        wrapper?.setModulationAmount(amount, source: conn.source, destination: conn.destination)
-        modConnections[idx].amount = amount
+        guard let conn = modConnections.first(where: { $0.id == id }) else { return }
+        updateModulation(source: conn.source, destination: conn.destination, amount: amount)
     }
 
     func updateModulation(source: String, destination: String, amount: Float) {
-        wrapper?.setModulationAmount(amount, source: source, destination: destination)
-        if let idx = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[idx].amount = amount
-        } else {
+        let scale = modulationScale(destination: destination)
+        let ui = quantizedPercent(amount, scale: scale)
+        wrapper?.setModulationAmount(ui * scale, source: source, destination: destination)
+        pinnedModKeys.insert(modKey(source, destination))
+        guard allModConnections.contains(where: { $0.source == source && $0.destination == destination }) else {
             refreshModulations()
+            return
+        }
+        updateStored(source: source, destination: destination) { $0.amount = ui }
+        if !modConnections.contains(where: { $0.source == source && $0.destination == destination }) {
+            publishVisibleModulations()
         }
     }
 
     func setModulationBipolar(source: String, destination: String, _ v: Bool) {
         wrapper?.setModulationBipolar(v, source: source, destination: destination)
-        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[i].bipolar = v
-        }
+        updateStored(source: source, destination: destination) { $0.bipolar = v }
     }
 
     func setModulationStereo(source: String, destination: String, _ v: Bool) {
         wrapper?.setModulationStereo(v, source: source, destination: destination)
-        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[i].stereo = v
-        }
+        updateStored(source: source, destination: destination) { $0.stereo = v }
     }
 
     func setModulationBypass(source: String, destination: String, _ v: Bool) {
         wrapper?.setModulationBypass(v, source: source, destination: destination)
-        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[i].bypass = v
-        }
+        updateStored(source: source, destination: destination) { $0.bypass = v }
     }
 
     func setModulationPower(source: String, destination: String, _ v: Float) {
         wrapper?.setModulationPower(v, source: source, destination: destination)
-        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
-            modConnections[i].power = v
-        }
+        updateStored(source: source, destination: destination) { $0.power = v }
     }
 
     func removeModulation(id: UUID) {
-        guard let idx = modConnections.firstIndex(where: { $0.id == id }) else { return }
-        let conn = modConnections[idx]
-        wrapper?.disconnectModulation(conn.source, from: conn.destination)
-        modConnections.remove(at: idx)
+        guard let conn = modConnections.first(where: { $0.id == id }) else { return }
+        removeModulation(source: conn.source, destination: conn.destination)
     }
 
     func removeModulation(source: String, destination: String) {
         wrapper?.disconnectModulation(source, from: destination)
+        let k = modKey(source, destination)
+        sessionModKeys.removeAll { $0 == k }
+        pinnedModKeys.remove(k)
+        allModConnections.removeAll { $0.source == source && $0.destination == destination }
         modConnections.removeAll { $0.source == source && $0.destination == destination }
     }
 
@@ -1297,10 +1461,11 @@ final class VitalAudioEngine: ObservableObject {
     func refreshModulations() {
         refreshModulationLists()
         guard let list = wrapper?.listModulations() else {
-            modConnections = []
+            allModConnections = []
+            publishVisibleModulations()
             return
         }
-        modConnections = list.compactMap { anyDict -> ModConnection? in
+        allModConnections = list.compactMap { anyDict -> ModConnection? in
             guard let dict = anyDict as? [String: Any],
                   let source = dict["source"] as? String,
                   let destination = dict["destination"] as? String else { return nil }
@@ -1319,10 +1484,77 @@ final class VitalAudioEngine: ObservableObject {
             let bypass = (dict["bypass"] as? NSNumber)?.boolValue ?? false
             let power = (dict["power"] as? NSNumber)?.floatValue ?? 0
             let index = (dict["index"] as? NSNumber)?.intValue ?? 0
-            return ModConnection(source: source, destination: destination, amount: amount,
+            // Engine stores FM depth in Vital units; the UI shows the Serum-calibrated %.
+            let uiAmount = min(max(amount / modulationScale(destination: destination), -1), 1)
+            return ModConnection(source: source, destination: destination, amount: uiAmount,
                                  bipolar: bipolar, stereo: stereo, bypass: bypass,
                                  power: power, index: index)
         }
+        publishVisibleModulations()
+    }
+
+    // MARK: - Drag & drop / knob ring modulation
+
+    /// Amount given to a connection created by dropping a source on a knob.
+    static let dropModulationAmount: Float = 0.25
+
+    /// Connections that target `destination` (drawn as the ring around its knob).
+    func modulations(to destination: String) -> [ModConnection] {
+        modConnections.filter { $0.destination == destination }
+    }
+
+    /// Drag & drop entry point. Creates `source → destination` using a free matrix slot
+    /// (amount == 0). An existing non-zero connection keeps its amount.
+    @discardableResult
+    func assignModulation(source: String, destination: String) -> Bool {
+        refreshModulations()
+        guard modulationSources.isEmpty || modulationSources.contains(source),
+              modulationDestinations.isEmpty || modulationDestinations.contains(destination)
+        else { return false }
+
+        let amount = Self.dropModulationAmount
+        if let existing = allModConnections.first(where: { $0.source == source && $0.destination == destination }) {
+            if existing.amount == 0 { setRingModulation(source: source, destination: destination, amount: amount) }
+            let k = modKey(source, destination)
+            sessionModKeys.removeAll { $0 == k }
+            sessionModKeys.append(k)
+            publishVisibleModulations()
+            return true
+        }
+
+        addModulation(source: source, destination: destination, amount: amount)
+        guard allModConnections.contains(where: { $0.source == source && $0.destination == destination })
+        else { return false }
+        setRingModulation(source: source, destination: destination, amount: amount)
+        return true
+    }
+
+    /// Amount edit coming from a knob ring (-1…1, same units as the MATRIX).
+    func setRingModulation(source: String, destination: String, amount: Float) {
+        let v = min(max(amount, -1), 1)
+        updateModulation(source: source, destination: destination, amount: v)
+        mirrorToLfoPanel(source: source, destination: destination, amount: v)
+    }
+
+    func removeRingModulation(source: String, destination: String) {
+        removeModulation(source: source, destination: destination)
+        mirrorToLfoPanel(source: source, destination: destination, amount: 0)
+    }
+
+    /// Keeps the LFO panel AMT knob in step when its own target is edited from a ring.
+    private func mirrorToLfoPanel(source: String, destination: String, amount: Float) {
+        for i in 0..<8 where source == "lfo_\(i + 1)" {
+            let ti = min(lfoTargets[i], Self.lfoTargets.count - 1)
+            guard Self.lfoTargets[ti] == destination else { continue }
+            lfoAmounts[i] = amount
+            if i == 0 { lfo1Amount = amount }
+        }
+    }
+
+    /// Keeps the published connections (and so the rings) in step with the LFO panel.
+    private func syncStoredLfoAmount(_ index: Int, destination: String, amount: Float) {
+        updateStored(source: "lfo_\(index + 1)", destination: destination) { $0.amount = amount }
+        publishVisibleModulations()
     }
 
     // MARK: - Sync all published → engine (used on start)
@@ -1609,6 +1841,7 @@ final class VitalAudioEngine: ObservableObject {
         // 4. Modulation matrix (settings.modulations) and LFO shapes (settings.lfos).
         wrapper?.loadModulationsAndLFOs(fromPresetJSON: data)
         ensureLfoPrewiring()
+        sessionModKeys.removeAll(); pinnedModKeys.removeAll()
         refreshOscTuneFromEngine()
 
         refreshSampleDisplay()
@@ -1653,7 +1886,7 @@ final class VitalAudioEngine: ObservableObject {
         osc1SpectralMorphType = Int(f("osc_1_spectral_morph_type").rounded())
         osc1SpectralMorphAmount = f("osc_1_spectral_morph_amount", 0.5)
         osc1DistortionType = Int(f("osc_1_distortion_type").rounded())
-        osc1DistortionAmount = f("osc_1_distortion_amount", 0.5)
+        osc1DistortionAmount = min(1, f("osc_1_distortion_amount", 0.5) / Self.distortionScale(forType: osc1DistortionType))
         osc1Destination = Int(f("osc_1_destination").rounded())
 
         osc2On = b("osc_2_on"); osc2Level = f("osc_2_level")
@@ -1668,7 +1901,7 @@ final class VitalAudioEngine: ObservableObject {
         osc2SpectralMorphType = Int(f("osc_2_spectral_morph_type").rounded())
         osc2SpectralMorphAmount = f("osc_2_spectral_morph_amount", 0.5)
         osc2DistortionType = Int(f("osc_2_distortion_type").rounded())
-        osc2DistortionAmount = f("osc_2_distortion_amount", 0.5)
+        osc2DistortionAmount = min(1, f("osc_2_distortion_amount", 0.5) / Self.distortionScale(forType: osc2DistortionType))
         osc2Destination = Int(f("osc_2_destination").rounded())
 
         osc3On = b("osc_3_on"); osc3Level = f("osc_3_level")
@@ -1683,7 +1916,7 @@ final class VitalAudioEngine: ObservableObject {
         osc3SpectralMorphType = Int(f("osc_3_spectral_morph_type").rounded())
         osc3SpectralMorphAmount = f("osc_3_spectral_morph_amount", 0.5)
         osc3DistortionType = Int(f("osc_3_distortion_type").rounded())
-        osc3DistortionAmount = f("osc_3_distortion_amount", 0.5)
+        osc3DistortionAmount = min(1, f("osc_3_distortion_amount", 0.5) / Self.distortionScale(forType: osc3DistortionType))
         osc3Destination = Int(f("osc_3_destination").rounded())
 
         // Sample
