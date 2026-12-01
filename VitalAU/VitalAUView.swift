@@ -116,6 +116,21 @@ final class VitalAUViewModel: ObservableObject {
     @Published var filter2Model = 0
     @Published var filter2Blend: Float = 0
     @Published var filter2Style = 0
+    /// Serum-style selector state (nil: style outside the list).
+    @Published var filter1Slope: FilterSlope? = .low12
+    @Published var filter2Slope: FilterSlope? = .low12
+    /// Same values as osc destinations: 0 F1, 1 F2, 2 F1+2, 3 FX, 4 OUT.
+    @Published var sampleDestination = 3
+    /// filter_2_filter_input: filter 1 output feeds filter 2.
+    @Published var filter2FromFilter1 = false
+
+    /// Low 6 and Low 18 can't be told apart from the engine style alone, so the
+    /// choice is remembered per audio unit while the extension process lives.
+    private struct SlopeMemory {
+        let slope: FilterSlope
+        let cutoff: Float
+    }
+    private static var slopeMemory: [ObjectIdentifier: [Int: SlopeMemory]] = [:]
 
     // MARK: Envelopes
     @Published var env1Attack: Float = 0.003
@@ -484,6 +499,7 @@ final class VitalAUViewModel: ObservableObject {
         filter1Blend = tree(69); filter2Blend = tree(70)
         // Must run before refreshModulations(): FM mode decides how matrix amounts are shown.
         loadOverflowFromEngine()
+        restoreFilterSlopes()
         refreshModulations()
         refreshSampleDisplay()
     }
@@ -547,6 +563,8 @@ final class VitalAUViewModel: ObservableObject {
         filter2Style = i("filter_2_style")
         filter1Keytrack = unit((g("filter_1_keytrack") + 1) / 2)
         filter2Keytrack = unit((g("filter_2_keytrack") + 1) / 2)
+        sampleDestination = min(max(i("sample_destination"), 0), Self.directOutDestination)
+        filter2FromFilter1 = b("filter_2_filter_input")
 
         // Envelopes
         env1Hold = g("env_1_hold"); env2Hold = g("env_2_hold")
@@ -823,6 +841,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc1Destination(_ v: Int) {
         osc1Destination = v
         eng("osc_1_destination", Float(v))
+        syncFilterInputs("osc1", destination: v)
         if v <= 2 {
             osc1FilterRoute = v
             set(40, Float(v))
@@ -830,6 +849,7 @@ final class VitalAUViewModel: ObservableObject {
     }
     func setOsc1FilterRoute(_ v: Int) {
         osc1FilterRoute = v; osc1Destination = v; set(40, Float(v))
+        syncFilterInputs("osc1", destination: v)
     }
 
     func setOsc2On(_ v: Bool) { osc2On = v; set(5, v ? 1 : 0) }
@@ -870,6 +890,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc2Destination(_ v: Int) {
         osc2Destination = v
         eng("osc_2_destination", Float(v))
+        syncFilterInputs("osc2", destination: v)
         if v <= 2 {
             osc2FilterRoute = v
             set(41, Float(v))
@@ -877,6 +898,7 @@ final class VitalAUViewModel: ObservableObject {
     }
     func setOsc2FilterRoute(_ v: Int) {
         osc2FilterRoute = v; osc2Destination = v; set(41, Float(v))
+        syncFilterInputs("osc2", destination: v)
     }
 
     func setOsc3On(_ v: Bool) { osc3On = v; set(10, v ? 1 : 0) }
@@ -917,6 +939,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc3Destination(_ v: Int) {
         osc3Destination = v
         eng("osc_3_destination", Float(v))
+        syncFilterInputs("osc3", destination: v)
         if v <= 2 {
             osc3FilterRoute = v
             set(42, Float(v))
@@ -924,6 +947,7 @@ final class VitalAUViewModel: ObservableObject {
     }
     func setOsc3FilterRoute(_ v: Int) {
         osc3FilterRoute = v; osc3Destination = v; set(42, Float(v))
+        syncFilterInputs("osc3", destination: v)
     }
 
     // MARK: Sample
@@ -937,7 +961,10 @@ final class VitalAUViewModel: ObservableObject {
 
     // MARK: Filters
     func setFilter1On(_ v: Bool) { filter1On = v; au.setFilterOn(1, v) }
-    func setFilterCutoff(_ v: Float) { filterCutoff = v; set(15, v) }
+    func setFilterCutoff(_ v: Float) {
+        filterCutoff = v; set(15, filter1Slope?.engineCutoff(v) ?? v)
+        rememberFilterSlopes()
+    }
     func setFilterResonance(_ v: Float) { filterResonance = v; set(16, v) }
     func setFilterDrive(_ v: Float) { filterDrive = v; set(17, v) }
     func setFilterModel(_ model: Int) { filterModel = min(max(model, 0), 7); set(18, Float(filterModel)) }
@@ -945,12 +972,117 @@ final class VitalAUViewModel: ObservableObject {
     func setFilter1Style(_ v: Int) { filter1Style = v; eng("filter_1_style", Float(v)) }
 
     func setFilter2On(_ v: Bool) { filter2On = v; au.setFilterOn(2, v) }
-    func setFilter2Cutoff(_ v: Float) { filter2Cutoff = v; set(36, v) }
+    func setFilter2Cutoff(_ v: Float) {
+        filter2Cutoff = v; set(36, filter2Slope?.engineCutoff(v) ?? v)
+        rememberFilterSlopes()
+    }
     func setFilter2Resonance(_ v: Float) { filter2Resonance = v; set(37, v) }
     func setFilter2Drive(_ v: Float) { filter2Drive = v; set(38, v) }
     func setFilter2Model(_ model: Int) { filter2Model = min(max(model, 0), 7); set(39, Float(filter2Model)) }
     func setFilter2Blend(_ v: Float) { filter2Blend = v; set(70, v) }
     func setFilter2Style(_ v: Int) { filter2Style = v; eng("filter_2_style", Float(v)) }
+
+    // MARK: Filter slope (Serum selector)
+
+    func setFilterSlope(_ filter: Int, _ slope: FilterSlope) {
+        if filter == 2 {
+            filter2Slope = slope
+            setFilter2Style(slope.style)
+            setFilter2Blend(slope.presetBlend)
+            setFilter2Cutoff(filter2Cutoff)   // applies or removes the Low 18 offset
+        } else {
+            filter1Slope = slope
+            setFilter1Style(slope.style)
+            setFilter1Blend(slope.presetBlend)
+            setFilterCutoff(filterCutoff)
+        }
+    }
+
+    private func rememberFilterSlopes() {
+        var memory: [Int: SlopeMemory] = [:]
+        if let s = filter1Slope { memory[1] = SlopeMemory(slope: s, cutoff: filterCutoff) }
+        if let s = filter2Slope { memory[2] = SlopeMemory(slope: s, cutoff: filter2Cutoff) }
+        Self.slopeMemory[ObjectIdentifier(au)] = memory
+    }
+
+    /// Called after the tree and the engine were read: filterCutoff holds the engine value.
+    private func restoreFilterSlopes() {
+        let memory = Self.slopeMemory[ObjectIdentifier(au)] ?? [:]
+        let ready = engineIsReady
+        func matches(_ m: SlopeMemory, style: Int, cutoff: Float) -> Bool {
+            (!ready || m.slope.style == style) && abs(m.slope.engineCutoff(m.cutoff) - cutoff) < 0.01
+        }
+        if let m = memory[1], matches(m, style: filter1Style, cutoff: filterCutoff) {
+            filter1Slope = m.slope; filter1Style = m.slope.style; filterCutoff = m.cutoff
+        } else {
+            filter1Slope = FilterSlope.inferred(fromStyle: filter1Style)
+        }
+        if let m = memory[2], matches(m, style: filter2Style, cutoff: filter2Cutoff) {
+            filter2Slope = m.slope; filter2Style = m.slope.style; filter2Cutoff = m.cutoff
+        } else {
+            filter2Slope = FilterSlope.inferred(fromStyle: filter2Style)
+        }
+    }
+
+    private func forgetFilterSlopes() {
+        Self.slopeMemory[ObjectIdentifier(au)] = nil
+        filter1Slope = .low12; filter2Slope = .low12
+    }
+
+    // MARK: Filter input routing
+
+    /// Source ids: "osc1", "osc2", "osc3", "sample".
+    private func destination(of source: String) -> Int {
+        switch source {
+        case "osc1": return osc1Destination
+        case "osc2": return osc2Destination
+        case "osc3": return osc3Destination
+        default: return sampleDestination
+        }
+    }
+
+    func isSource(_ source: String, routedTo filter: Int) -> Bool {
+        let d = destination(of: source)
+        return d == 2 || d == filter - 1
+    }
+
+    private func syncFilterInputs(_ source: String, destination d: Int) {
+        eng("filter_1_\(source)_input", d == 0 || d == 2 ? 1 : 0)
+        eng("filter_2_\(source)_input", d == 1 || d == 2 ? 1 : 0)
+    }
+
+    /// Adds or removes one filter from the source's destination, like Vital's own toggles.
+    func toggleFilterInput(_ source: String, filter: Int) {
+        var toFilter1 = isSource(source, routedTo: 1)
+        var toFilter2 = isSource(source, routedTo: 2)
+        if filter == 1 { toFilter1.toggle() } else { toFilter2.toggle() }
+        let d: Int
+        switch (toFilter1, toFilter2) {
+        case (true, true):   d = 2
+        case (true, false):  d = 0
+        case (false, true):  d = 1
+        case (false, false): d = 3   // effects
+        }
+        switch source {
+        case "osc1": setOsc1Destination(d)
+        case "osc2": setOsc2Destination(d)
+        case "osc3": setOsc3Destination(d)
+        default: setSampleDestination(d)
+        }
+    }
+
+    func setSampleDestination(_ v: Int) {
+        sampleDestination = min(max(v, 0), Self.directOutDestination)
+        eng("sample_destination", Float(sampleDestination))
+        syncFilterInputs("sample", destination: sampleDestination)
+    }
+
+    func setFilter2FromFilter1(_ on: Bool) {
+        filter2FromFilter1 = on
+        // The two serial directions are mutually exclusive (avoid a feedback loop).
+        if on { eng("filter_1_filter_input", 0) }
+        eng("filter_2_filter_input", on ? 1 : 0)
+    }
 
     // MARK: Envelopes
     func setEnv1Attack(_ v: Float) { env1Attack = v; set(19, v) }
@@ -1370,6 +1502,7 @@ final class VitalAUViewModel: ObservableObject {
         armedModSource = nil
         modConnections = []
         refreshModulations()
+        forgetFilterSlopes()
         au.loadVitalPreset(from: url) { [weak self] name in
             guard let self else { return }
             self.loadFromAU()
@@ -1391,6 +1524,10 @@ final class VitalAUViewModel: ObservableObject {
         lfoTargets = Array(repeating: 0, count: 8)
         lfo1Amount = 0.3; lfo1Target = 0
         au.resetToInit()
+        forgetFilterSlopes()
+        setFilter1Style(0); setFilter2Style(0)
+        setFilter1Blend(0); setFilter2Blend(0)
+        setSampleDestination(3); setFilter2FromFilter1(false)
         au.setFilterOn(1, true); au.setFilterOn(2, true)
         filter1On = true; filter2On = true
         osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
@@ -1828,30 +1965,66 @@ struct VitalAUView: View {
             oscSection(3)
             SampleSection(engine: viewModel)
             HStack(alignment: .top, spacing: 5) {
-                FilterSection(
-                    filterNumber: 1, accentColor: VitalColors.warmOrange,
-                    isOn: Binding(get: { viewModel.filter1On }, set: { viewModel.setFilter1On($0) }),
-                    cutoff: Binding(get: { (viewModel.filterCutoff - 8) / 128 },
-                                    set: { viewModel.setFilterCutoff($0 * 128 + 8) }),
-                    resonance: Binding(get: { viewModel.filterResonance }, set: { viewModel.setFilterResonance($0) }),
-                    drive: Binding(get: { viewModel.filterDrive }, set: { viewModel.setFilterDrive($0) }),
-                    model: Binding(get: { viewModel.filterModel }, set: { viewModel.setFilterModel($0) }),
-                    blend: Binding(get: { viewModel.filter1Blend }, set: { viewModel.setFilter1Blend($0) }),
-                    keytrack: Binding(get: { viewModel.filter1Keytrack }, set: { viewModel.setFilter1Keytrack($0) })
-                )
-                FilterSection(
-                    filterNumber: 2, accentColor: VitalColors.warmOrange,
-                    isOn: Binding(get: { viewModel.filter2On }, set: { viewModel.setFilter2On($0) }),
-                    cutoff: Binding(get: { (viewModel.filter2Cutoff - 8) / 128 },
-                                    set: { viewModel.setFilter2Cutoff($0 * 128 + 8) }),
-                    resonance: Binding(get: { viewModel.filter2Resonance }, set: { viewModel.setFilter2Resonance($0) }),
-                    drive: Binding(get: { viewModel.filter2Drive }, set: { viewModel.setFilter2Drive($0) }),
-                    model: Binding(get: { viewModel.filter2Model }, set: { viewModel.setFilter2Model($0) }),
-                    blend: Binding(get: { viewModel.filter2Blend }, set: { viewModel.setFilter2Blend($0) }),
-                    keytrack: Binding(get: { viewModel.filter2Keytrack }, set: { viewModel.setFilter2Keytrack($0) })
-                )
+                filter1Panel
+                filter2Panel
             }
         }
+    }
+
+    // Each filter panel is built on its own to keep type-checking light.
+    private var filter1Panel: some View {
+        FilterSection(
+            filterNumber: 1, accentColor: VitalColors.warmOrange,
+            isOn: Binding(get: { viewModel.filter1On }, set: { viewModel.setFilter1On($0) }),
+            cutoff: Binding(get: { (viewModel.filterCutoff - 8) / 128 },
+                            set: { viewModel.setFilterCutoff($0 * 128 + 8) }),
+            resonance: Binding(get: { viewModel.filterResonance }, set: { viewModel.setFilterResonance($0) }),
+            drive: Binding(get: { viewModel.filterDrive }, set: { viewModel.setFilterDrive($0) }),
+            model: Binding(get: { viewModel.filterModel }, set: { viewModel.setFilterModel($0) }),
+            blend: Binding(get: { viewModel.filter1Blend }, set: { viewModel.setFilter1Blend($0) }),
+            keytrack: Binding(get: { viewModel.filter1Keytrack }, set: { viewModel.setFilter1Keytrack($0) }),
+            slope: viewModel.filter1Slope,
+            onSlope: { viewModel.setFilterSlope(1, $0) },
+            inputs: sourceInputs(filter: 1)
+        )
+    }
+
+    private var filter2Panel: some View {
+        FilterSection(
+            filterNumber: 2, accentColor: VitalColors.warmOrange,
+            isOn: Binding(get: { viewModel.filter2On }, set: { viewModel.setFilter2On($0) }),
+            cutoff: Binding(get: { (viewModel.filter2Cutoff - 8) / 128 },
+                            set: { viewModel.setFilter2Cutoff($0 * 128 + 8) }),
+            resonance: Binding(get: { viewModel.filter2Resonance }, set: { viewModel.setFilter2Resonance($0) }),
+            drive: Binding(get: { viewModel.filter2Drive }, set: { viewModel.setFilter2Drive($0) }),
+            model: Binding(get: { viewModel.filter2Model }, set: { viewModel.setFilter2Model($0) }),
+            blend: Binding(get: { viewModel.filter2Blend }, set: { viewModel.setFilter2Blend($0) }),
+            keytrack: Binding(get: { viewModel.filter2Keytrack }, set: { viewModel.setFilter2Keytrack($0) }),
+            slope: viewModel.filter2Slope,
+            onSlope: { viewModel.setFilterSlope(2, $0) },
+            inputs: sourceInputs(filter: 2) + [serialInput]
+        )
+    }
+
+    private func sourceInputs(filter: Int) -> [FilterInputButton] {
+        let sources: [(label: String, id: String)] = [
+            ("O1", "osc1"), ("O2", "osc2"), ("O3", "osc3"), ("SMP", "sample")
+        ]
+        return sources.map { source in
+            FilterInputButton(
+                label: source.label,
+                isOn: viewModel.isSource(source.id, routedTo: filter),
+                toggle: { viewModel.toggleFilterInput(source.id, filter: filter) }
+            )
+        }
+    }
+
+    private var serialInput: FilterInputButton {
+        FilterInputButton(
+            label: "F1",
+            isOn: viewModel.filter2FromFilter1,
+            toggle: { viewModel.setFilter2FromFilter1(!viewModel.filter2FromFilter1) }
+        )
     }
 
     // Built outside oscSection to keep its type-checking light.
