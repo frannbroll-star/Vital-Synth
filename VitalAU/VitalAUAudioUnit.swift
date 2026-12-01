@@ -48,6 +48,12 @@ public class VitalAUAudioUnit: AUAudioUnit {
     private var outputBus: AUAudioUnitBus!
     private var outputBuses: AUAudioUnitBusArray!
     private var paramValues: [AUParameterAddress: AUValue] = [:]
+    /// Every routing made through this AU. Survives while `wrapper` is nil and is
+    /// replayed by allocateRenderResources(). Amounts are engine values.
+    private var userModulations: [(source: String, destination: String, amount: Float, bipolar: Bool, stereo: Bool, bypass: Bool, power: Float)] = []
+    /// Routings the user removed, so default wiring is not restored on reallocation.
+    private var removedModulations: [(source: String, destination: String)] = []
+    private let modLock = NSLock()
     private let loadQueue = DispatchQueue(label: "com.vitalsynth.au.wavetableLoad", qos: .userInitiated)
     private lazy var _renderBlock: AUInternalRenderBlock = self.makeRenderBlock()
 
@@ -76,18 +82,13 @@ public class VitalAUAudioUnit: AUAudioUnit {
         for (addr, val) in paramValues {
             applyParam(addr: addr, value: val, to: w)
         }
-        // Pre-connect all 8 LFOs to every target at amount 0, then activate selections.
-        for lfoIdx in 1...8 {
-            let source = "lfo_\(lfoIdx)"
-            for t in lfoTargets {
-                _ = w.connectModulation(source, to: t, amount: 0.0)
-            }
-        }
+        // LFO routings are connected on demand: the engine has a limited number of
+        // modulation slots, so pre-connecting every LFO to every target would fill them.
         let targetIdx = Int((paramValues[44] ?? 0).rounded())
-        let targetParam = lfoTargets[min(targetIdx, lfoTargets.count - 1)]
-        let lfoAmt = paramValues[43] ?? 0.3
-        w.setModulationAmount(lfoAmt, source: "lfo_1", destination: targetParam)
+        let targetParam = lfoTargets[min(max(targetIdx, 0), lfoTargets.count - 1)]
+        applyLfo1(amount: paramValues[43] ?? 0.3, destination: targetParam, to: w)
         _ = w.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0.5)
+        replayModulations(on: w)
         wrapper = w
     }
 
@@ -174,31 +175,129 @@ public class VitalAUAudioUnit: AUAudioUnit {
     }
 
     func connectModulation(_ source: String, to destination: String, amount: Float) -> Bool {
-        wrapper?.connectModulation(source, to: destination, amount: amount) ?? false
+        storeModulation(source, destination, createIfMissing: true) { $0.amount = amount }
+        // No engine yet: the routing is registered and applied on allocation.
+        guard let w = wrapper else { return true }
+        let ok = isConnected(source, destination, in: w)
+            || w.connectModulation(source, to: destination, amount: amount)
+        if ok { w.setModulationAmount(amount, source: source, destination: destination) }
+        return ok
     }
 
     func disconnectModulation(_ source: String, from destination: String) {
+        modLock.lock()
+        userModulations.removeAll { $0.source == source && $0.destination == destination }
+        removedModulations.removeAll { $0.source == source && $0.destination == destination }
+        removedModulations.append((source: source, destination: destination))
+        modLock.unlock()
         wrapper?.disconnectModulation(source, from: destination)
     }
 
     func setModulationAmount(_ amount: Float, source: String, destination: String) {
-        wrapper?.setModulationAmount(amount, source: source, destination: destination)
+        // A zero amount never creates a routing on its own.
+        storeModulation(source, destination, createIfMissing: amount != 0) { $0.amount = amount }
+        guard let w = wrapper else { return }
+        if amount != 0 && !isConnected(source, destination, in: w) {
+            _ = w.connectModulation(source, to: destination, amount: amount)
+        }
+        w.setModulationAmount(amount, source: source, destination: destination)
     }
 
     func setModulationBipolar(_ bipolar: Bool, source: String, destination: String) {
+        storeModulation(source, destination, createIfMissing: false) { $0.bipolar = bipolar }
         wrapper?.setModulationBipolar(bipolar, source: source, destination: destination)
     }
 
     func setModulationStereo(_ stereo: Bool, source: String, destination: String) {
+        storeModulation(source, destination, createIfMissing: false) { $0.stereo = stereo }
         wrapper?.setModulationStereo(stereo, source: source, destination: destination)
     }
 
     func setModulationBypass(_ bypass: Bool, source: String, destination: String) {
+        storeModulation(source, destination, createIfMissing: false) { $0.bypass = bypass }
         wrapper?.setModulationBypass(bypass, source: source, destination: destination)
     }
 
     func setModulationPower(_ power: Float, source: String, destination: String) {
+        storeModulation(source, destination, createIfMissing: false) { $0.power = power }
         wrapper?.setModulationPower(power, source: source, destination: destination)
+    }
+
+    // MARK: Modulation registry
+
+    private func engineModulations(_ w: VitalEngineWrapper?) -> [[String: Any]] {
+        guard let list = w?.listModulations() else { return [] }
+        return list.compactMap { $0 as? [String: Any] }
+    }
+
+    private func engineModulation(_ source: String, _ destination: String,
+                                  in w: VitalEngineWrapper?) -> [String: Any]? {
+        engineModulations(w).first {
+            ($0["source"] as? String) == source && ($0["destination"] as? String) == destination
+        }
+    }
+
+    private func isConnected(_ source: String, _ destination: String, in w: VitalEngineWrapper) -> Bool {
+        engineModulation(source, destination, in: w) != nil
+    }
+
+    /// Updates a registry entry. A new entry starts from the engine's current values.
+    private func storeModulation(
+        _ source: String, _ destination: String, createIfMissing: Bool,
+        change: (inout (source: String, destination: String, amount: Float, bipolar: Bool, stereo: Bool, bypass: Bool, power: Float)) -> Void
+    ) {
+        let live = engineModulation(source, destination, in: wrapper)
+        modLock.lock()
+        defer { modLock.unlock() }
+        if let i = userModulations.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            change(&userModulations[i])
+        } else if createIfMissing || live != nil {
+            var entry = (source: source, destination: destination,
+                         amount: (live?["amount"] as? NSNumber)?.floatValue ?? Float(0),
+                         bipolar: (live?["bipolar"] as? NSNumber)?.boolValue ?? false,
+                         stereo: (live?["stereo"] as? NSNumber)?.boolValue ?? false,
+                         bypass: (live?["bypass"] as? NSNumber)?.boolValue ?? false,
+                         power: (live?["power"] as? NSNumber)?.floatValue ?? Float(0))
+            change(&entry)
+            userModulations.append(entry)
+        } else {
+            return
+        }
+        removedModulations.removeAll { $0.source == source && $0.destination == destination }
+    }
+
+    private func replayModulations(on w: VitalEngineWrapper) {
+        modLock.lock()
+        let stored = userModulations
+        let removed = removedModulations
+        modLock.unlock()
+        // Removals first, so they free slots for the stored routings.
+        for m in removed {
+            w.disconnectModulation(m.source, from: m.destination)
+        }
+        for m in stored {
+            if !isConnected(m.source, m.destination, in: w) {
+                _ = w.connectModulation(m.source, to: m.destination, amount: m.amount)
+            }
+            w.setModulationAmount(m.amount, source: m.source, destination: m.destination)
+            w.setModulationBipolar(m.bipolar, source: m.source, destination: m.destination)
+            w.setModulationStereo(m.stereo, source: m.source, destination: m.destination)
+            w.setModulationBypass(m.bypass, source: m.source, destination: m.destination)
+            w.setModulationPower(m.power, source: m.source, destination: m.destination)
+        }
+    }
+
+    /// LFO 1 routing driven by the AUParameterTree (addresses 43 / 44).
+    private func applyLfo1(amount: Float, destination: String, to w: VitalEngineWrapper) {
+        if !isConnected("lfo_1", destination, in: w) {
+            guard amount != 0 else { return }
+            _ = w.connectModulation("lfo_1", to: destination, amount: amount)
+        }
+        w.setModulationAmount(amount, source: "lfo_1", destination: destination)
+        // Only live changes update the registry; allocation replays it afterwards.
+        if w === wrapper {
+            storeModulation("lfo_1", destination, createIfMissing: amount != 0) { $0.amount = amount }
+        }
     }
 
     func modulationSourceNames() -> [String] {
@@ -209,9 +308,22 @@ public class VitalAUAudioUnit: AUAudioUnit {
         (wrapper?.modulationDestinationNames() as? [String]) ?? []
     }
 
+    /// Engine routings plus any registered routing the engine does not report yet.
     func listModulations() -> [[String: Any]] {
-        guard let list = wrapper?.listModulations() else { return [] }
-        return list.compactMap { $0 as? [String: Any] }
+        var result = engineModulations(wrapper)
+        modLock.lock()
+        let stored = userModulations
+        modLock.unlock()
+        for m in stored where !result.contains(where: {
+            ($0["source"] as? String) == m.source && ($0["destination"] as? String) == m.destination
+        }) {
+            result.append([
+                "source": m.source, "destination": m.destination, "amount": m.amount,
+                "bipolar": m.bipolar, "stereo": m.stereo, "bypass": m.bypass,
+                "power": m.power, "index": result.count
+            ])
+        }
+        return result
     }
 
     // MARK: - Init patch
@@ -219,6 +331,19 @@ public class VitalAUAudioUnit: AUAudioUnit {
     func resetToInit() {
         allNotesOff()
         wrapper?.loadDefaultWavetables()
+        // INIT clears every routing and frees the engine's modulation slots.
+        for m in engineModulations(wrapper) {
+            if let source = m["source"] as? String, let destination = m["destination"] as? String {
+                wrapper?.disconnectModulation(source, from: destination)
+            }
+        }
+        modLock.lock()
+        userModulations.removeAll()
+        removedModulations.removeAll()
+        modLock.unlock()
+        // Set first, so address 43 is not applied to the previous LFO 1 target.
+        paramValues[43] = 0.3
+        paramValues[44] = 0
         let defaults: [(AUParameterAddress, Float)] = [
             (0,1),(1,1),(2,0.5),(3,0),(4,0),
             (5,0),(6,0),(7,0.5),(8,0),(9,0),
@@ -247,6 +372,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
             if let w = wrapper { applyParam(addr: addr, value: val, to: w) }
             parameterTree?.parameter(withAddress: addr)?.setValue(val, originator: nil)
         }
+        _ = connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0.5)
     }
 
     // MARK: - Wavetable display frames
@@ -786,16 +912,15 @@ public class VitalAUAudioUnit: AUAudioUnit {
         case 42: applyOscRouting(3, route: value, to: w)
         case 43:
             let targetIdx = Int((paramValues[44] ?? 0).rounded())
-            let targetParam = lfoTargets[min(targetIdx, lfoTargets.count - 1)]
-            w.setModulationAmount(value, source: "lfo_1", destination: targetParam)
+            let targetParam = lfoTargets[min(max(targetIdx, 0), lfoTargets.count - 1)]
+            applyLfo1(amount: value, destination: targetParam, to: w)
         case 44:
             let oldIdx = Int((paramValues[44] ?? 0).rounded())
-            let oldParam = lfoTargets[min(oldIdx, lfoTargets.count - 1)]
-            w.setModulationAmount(0, source: "lfo_1", destination: oldParam)
+            let oldParam = lfoTargets[min(max(oldIdx, 0), lfoTargets.count - 1)]
+            applyLfo1(amount: 0, destination: oldParam, to: w)
             let newIdx = Int(value.rounded())
-            let newParam = lfoTargets[min(newIdx, lfoTargets.count - 1)]
-            let amt = paramValues[43] ?? 0.3
-            w.setModulationAmount(amt, source: "lfo_1", destination: newParam)
+            let newParam = lfoTargets[min(max(newIdx, 0), lfoTargets.count - 1)]
+            applyLfo1(amount: paramValues[43] ?? 0.3, destination: newParam, to: w)
         case 45:
             w.setParameter("legato",    value: value)
             w.setParameter("polyphony", value: value > 0.5 ? 1 : 16)
