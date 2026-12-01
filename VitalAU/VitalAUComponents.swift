@@ -751,7 +751,15 @@ struct EnvelopeShapeView: View {
     var decay: Float
     var sustain: Float
     var release: Float
+    /// env_N_decay_power (-6…+6). 0 = straight line, negative = concave "L" fall, positive = convex.
+    var decayPower: Float = 0
     var color: Color = VitalColors.accent
+
+    /// Vital's power scale: 0…1 in, 0…1 out, bent by `power`.
+    private static func powerScale(_ t: Double, _ power: Double) -> Double {
+        if abs(power) < 0.01 { return t }
+        return (exp(power * t) - 1) / (exp(power) - 1)
+    }
 
     var body: some View {
         Canvas { ctx, size in
@@ -773,7 +781,12 @@ struct EnvelopeShapeView: View {
             path.addLine(to: .init(x: xDel, y: yB))
             path.addLine(to: .init(x: xA, y: yT))
             path.addLine(to: .init(x: xH, y: yT))
-            path.addLine(to: .init(x: xD, y: yS))
+            let steps = 28
+            for k in 1...steps {
+                let t = Double(k) / Double(steps)
+                let p = Self.powerScale(t, Double(decayPower))
+                path.addLine(to: .init(x: xH + (xD - xH) * t, y: yT + (yS - yT) * p))
+            }
             path.addLine(to: .init(x: xS, y: yS))
             path.addLine(to: .init(x: xR, y: yB))
 
@@ -1800,9 +1813,17 @@ struct ModulationSidePanel: View {
                         decay: stages.decay.wrappedValue,
                         sustain: stages.sustain.wrappedValue,
                         release: stages.release.wrappedValue,
+                        decayPower: engine.envDecayPower[safe: envTab] ?? 0,
                         color: VitalColors.modTeal
                     )
                     .frame(height: 78)
+                    .overlay(alignment: .topTrailing) {
+                        Text(String(format: "CURVE %+.1f", engine.envDecayPower[safe: envTab] ?? 0))
+                            .font(.system(size: 7, weight: .bold, design: .monospaced))
+                            .foregroundColor(VitalColors.labelText)
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                            .allowsHitTesting(false)
+                    }
 
                     HStack(spacing: 0) {
                         VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_attack")
@@ -1814,6 +1835,11 @@ struct ModulationSidePanel: View {
                         VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_sustain")
                         Spacer(minLength: 4)
                         VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_release")
+                        Spacer(minLength: 4)
+                        VitalKnob(label: "CURVE", value: Binding(
+                            get: { min(1, max(0, ((engine.envDecayPower[safe: envTab] ?? 0) + 6) / 12)) },
+                            set: { engine.setEnvDecayPower(envTab, $0 * 12 - 6) }
+                        ), size: 34, color: VitalColors.warmOrange)
                     }
                     .padding(.horizontal, 4)
                 }
@@ -2504,6 +2530,71 @@ struct AUModMatrixView: View {
     ]
 }
 
+// MARK: - Integer amount field (-100…+100, tap to type)
+
+private struct AUModAmountField: View {
+    /// Engine-side UI amount in -1…1.
+    let amount: Float
+    /// Called with the new amount already divided by 100.0 (-1…1).
+    let onCommit: (Float) -> Void
+
+    @State private var editing = false
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var intValue: Int { Int((amount * 100).rounded()) }
+
+    private var displayText: String {
+        intValue > 0 ? "+\(intValue)" : "\(intValue)"
+    }
+
+    var body: some View {
+        Group {
+            if editing {
+                TextField("", text: $text)
+                    .focused($focused)
+                    .multilineTextAlignment(.center)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(VitalColors.modTeal)
+                    .frame(width: 54, height: 16)
+                    .background(VitalColors.bodyHeading)
+                    .cornerRadius(3)
+                    #if os(iOS)
+                    .keyboardType(.numbersAndPunctuation)
+                    #endif
+                    .onSubmit { commit() }
+                    .onChange(of: focused) { isFocused in
+                        if !isFocused && editing { commit() }
+                    }
+            } else {
+                Text(displayText)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundColor(VitalColors.labelText)
+                    .frame(width: 54, height: 16)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        text = "\(intValue)"
+                        editing = true
+                        DispatchQueue.main.async { focused = true }
+                    }
+            }
+        }
+    }
+
+    private func commit() {
+        guard editing else { return }
+        editing = false
+        focused = false
+        let cleaned = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let typed = Float(cleaned) else { return }
+        let clamped = min(100, max(-100, typed.rounded()))
+        onCommit(clamped / 100.0)
+    }
+}
+
 // MARK: - Connection row
 
 private struct AUModMatrixRow: View {
@@ -2567,16 +2658,17 @@ private struct AUModMatrixRow: View {
             ), size: 28, color: VitalColors.warmOrange)
             .frame(width: 52)
 
-            // Amount (-1…1)
+            // Amount: Serum-style integer scale -100…+100 (engine gets value / 100)
             VStack(spacing: 2) {
                 Slider(value: Binding(
-                    get: { Double(live.amount) },
-                    set: { engine.updateModulation(source: live.source, destination: live.destination, amount: Float($0)) }
-                ), in: -1...1)
+                    get: { Double((live.amount * 100).rounded()) },
+                    set: { engine.updateModulation(source: live.source, destination: live.destination,
+                                                   amount: Float($0.rounded()) / 100.0) }
+                ), in: -100...100, step: 1)
                 .accentColor(VitalColors.modTeal)
-                Text(String(format: "%+.2f", live.amount))
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundColor(VitalColors.labelText)
+                AUModAmountField(amount: live.amount) { newAmount in
+                    engine.updateModulation(source: live.source, destination: live.destination, amount: newAmount)
+                }
             }
             .frame(maxWidth: .infinity)
 
@@ -2620,6 +2712,8 @@ struct AUEffectsExtraPanel: View {
                     delayBlock
                     Divider().background(Color.white.opacity(0.08))
                     modulationFxBlock
+                    Divider().background(Color.white.opacity(0.08))
+                    compressorModeBlock
                     Divider().background(Color.white.opacity(0.08))
                     distortionFilterBlock
                 }
@@ -2668,6 +2762,37 @@ struct AUEffectsExtraPanel: View {
             .padding(8)
         }
         .frame(width: 140)
+    }
+
+    private var compressorModeBlock: some View {
+        VStack(spacing: 0) {
+            header("COMPRESSOR MODE", color: VitalColors.fxCompressor)
+            VStack(spacing: 4) {
+                compressorModeButton("SINGLE", selected: engine.compressorBands == 3) {
+                    engine.setCompressorMode(multibandOTT: false)
+                }
+                compressorModeButton("MULTIBAND (OTT)", selected: engine.compressorBands == 0) {
+                    engine.setCompressorMode(multibandOTT: true)
+                }
+            }
+            .padding(8)
+        }
+        .frame(width: 130)
+    }
+
+    private func compressorModeButton(_ title: String, selected: Bool,
+                                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 8, weight: .bold))
+                .foregroundColor(selected ? .black : VitalColors.labelText)
+                .frame(maxWidth: .infinity)
+                .frame(height: 22)
+                .background(selected ? VitalColors.fxCompressor : VitalColors.bodyHeading)
+                .cornerRadius(2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var distortionFilterBlock: some View {
