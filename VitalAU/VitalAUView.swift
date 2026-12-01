@@ -169,6 +169,9 @@ final class VitalAUViewModel: ObservableObject {
     @Published var env6Sustain: Float = 1
     @Published var env6Release: Float = 0.5476
 
+    /// env_1_decay_power … env_6_decay_power, range -6…+6 (0 = linear, negative = concave "L" fall).
+    @Published var envDecayPower: [Float] = Array(repeating: 0, count: 6)
+
     // MARK: LFOs
     @Published var lfoRates: [Float] = Array(repeating: 0.25, count: 8)
     @Published var lfoPhases: [Float] = Array(repeating: 0, count: 8)
@@ -192,6 +195,8 @@ final class VitalAUViewModel: ObservableObject {
     @Published var chorusFrequency: Float = 0.333
 
     @Published var compressorOn = false
+    /// compressor_enabled_bands: 3 = single band, 0 = multiband (1/2 = low-only / high-only).
+    @Published var compressorBands = 0
     @Published var compressorMix: Float = 1
     @Published var compressorAttack: Float = 0.5
     @Published var compressorRelease: Float = 0.5
@@ -576,6 +581,9 @@ final class VitalAUViewModel: ObservableObject {
         env5Sustain = g("env_5_sustain"); env5Release = g("env_5_release")
         env6Attack = g("env_6_attack"); env6Hold = g("env_6_hold"); env6Decay = g("env_6_decay")
         env6Sustain = g("env_6_sustain"); env6Release = g("env_6_release")
+        for n in 0..<6 {
+            envDecayPower[n] = min(6, max(-6, g("env_\(n + 1)_decay_power")))
+        }
 
         // LFO / Random
         for n in 0..<8 {
@@ -594,6 +602,7 @@ final class VitalAUViewModel: ObservableObject {
         chorusModDepth = g("chorus_mod_depth")
         chorusFrequency = unit((g("chorus_frequency") + 6) / 9)
         compressorOn = b("compressor_on")
+        compressorBands = min(max(i("compressor_enabled_bands"), 0), 3)
         compressorMix = g("compressor_mix")
         compressorAttack = g("compressor_attack")
         compressorRelease = g("compressor_release")
@@ -689,14 +698,43 @@ final class VitalAUViewModel: ObservableObject {
         (1...3).first { destination == "osc_\($0)_distortion_amount" }
     }
 
-    private func engineModAmount(_ ui: Float, destination: String) -> Float {
-        guard let osc = distortionOsc(for: destination) else { return ui }
-        return engineDistortionValue(ui, osc: osc)
+    /// Current AMT knob position (0…1) of an oscillator.
+    private func distortionAmountFor(osc: Int) -> Float {
+        switch osc {
+        case 2: return osc2DistortionAmount
+        case 3: return osc3DistortionAmount
+        default: return osc1DistortionAmount
+        }
     }
 
+    /// Serum adds the matrix amount on top of the AMT knob position and then applies the FM
+    /// curve, so the engine receives the incremental difference:
+    /// serumFMCurve(clamp(u + ui)) - serumFMCurve(u)   (same formula for ui >= 0 and ui < 0).
+    private func engineModAmount(_ ui: Float, destination: String) -> Float {
+        guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return ui }
+        let u = distortionAmountFor(osc: osc)
+        return Self.serumFMCurve(max(0, min(1, u + ui))) - Self.serumFMCurve(u)
+    }
+
+    /// Inverse of `engineModAmount` for the current knob position `u`.
     private func uiModAmount(_ engineValue: Float, destination: String) -> Float {
-        guard let osc = distortionOsc(for: destination) else { return engineValue }
-        return uiDistortionValue(engineValue, osc: osc)
+        guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return engineValue }
+        if engineValue == 0 { return 0 }
+        let u = distortionAmountFor(osc: osc)
+        let target = max(0, min(Self.serumFMScale, Self.serumFMCurve(u) + engineValue))
+        let ui = Self.serumFMInverse(target) - u
+        return abs(ui) < 0.00001 ? 0 : ui
+    }
+
+    /// Re-sends every matrix row that targets this oscillator's AMT so the incremental
+    /// delta stays exact after the knob moves.
+    private func retargetFMModulations(osc: Int) {
+        guard isFMMode(osc: osc) else { return }
+        let destination = "osc_\(osc)_distortion_amount"
+        for c in modConnections where c.destination == destination {
+            au.setModulationAmount(engineModAmount(c.amount, destination: destination),
+                                   source: c.source, destination: destination)
+        }
     }
 
     /// Changes the distortion type and, when FM mode is entered or left, rewrites the
@@ -837,6 +875,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc1DistortionAmount(_ v: Float) {
         osc1DistortionAmount = v
         eng("osc_1_distortion_amount", engineDistortionValue(v, osc: 1))
+        retargetFMModulations(osc: 1)
     }
     func setOsc1Destination(_ v: Int) {
         osc1Destination = v
@@ -886,6 +925,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc2DistortionAmount(_ v: Float) {
         osc2DistortionAmount = v
         eng("osc_2_distortion_amount", engineDistortionValue(v, osc: 2))
+        retargetFMModulations(osc: 2)
     }
     func setOsc2Destination(_ v: Int) {
         osc2Destination = v
@@ -935,6 +975,7 @@ final class VitalAUViewModel: ObservableObject {
     func setOsc3DistortionAmount(_ v: Float) {
         osc3DistortionAmount = v
         eng("osc_3_distortion_amount", engineDistortionValue(v, osc: 3))
+        retargetFMModulations(osc: 3)
     }
     func setOsc3Destination(_ v: Int) {
         osc3Destination = v
@@ -1085,6 +1126,12 @@ final class VitalAUViewModel: ObservableObject {
     }
 
     // MARK: Envelopes
+    func setEnvDecayPower(_ i: Int, _ v: Float) {
+        guard (0..<6).contains(i) else { return }
+        let clamped = min(6, max(-6, v))
+        envDecayPower[i] = clamped
+        eng("env_\(i + 1)_decay_power", clamped)
+    }
     func setEnv1Attack(_ v: Float) { env1Attack = v; set(19, v) }
     func setEnv1Hold(_ v: Float) { env1Hold = v; eng("env_1_hold", v) }
     func setEnv1Decay(_ v: Float) { env1Decay = v; set(20, v) }
@@ -1203,6 +1250,21 @@ final class VitalAUViewModel: ObservableObject {
     func setChorusFrequency(_ v: Float) { chorusFrequency = v; eng("chorus_frequency", -6 + 9 * v) }
 
     func setCompressorOn(_ v: Bool) { compressorOn = v; eng("compressor_on", v ? 1 : 0) }
+    /// Quick SINGLE / MULTIBAND (OTT) switch. Multiband turns the compressor on and applies
+    /// OTT-style band gains (dB); single band only changes compressor_enabled_bands.
+    func setCompressorMode(multibandOTT: Bool) {
+        if multibandOTT {
+            compressorBands = 0
+            eng("compressor_enabled_bands", 0)
+            eng("compressor_low_gain", 9)
+            eng("compressor_band_gain", 6)
+            eng("compressor_high_gain", 9)
+            setCompressorOn(true)
+        } else {
+            compressorBands = 3
+            eng("compressor_enabled_bands", 3)
+        }
+    }
     func setCompressorMix(_ v: Float) { compressorMix = v; eng("compressor_mix", v) }
     func setCompressorAttack(_ v: Float) { compressorAttack = v; eng("compressor_attack", v) }
     func setCompressorRelease(_ v: Float) { compressorRelease = v; eng("compressor_release", v) }
@@ -1542,6 +1604,7 @@ final class VitalAUViewModel: ObservableObject {
         setOsc3SpectralMorphAmount(0.5); setOsc3DistortionType(0); setOsc3DistortionAmount(0.5)
         setSamplePan(0.5); setSampleTranspose(0); setSampleLoop(true)
         setEnv1Hold(0); setEnv2Hold(0)
+        for i in 0..<6 { setEnvDecayPower(i, 0) }
         for e in 3...6 {
             eng("env_\(e)_attack", 0); eng("env_\(e)_hold", 0)
             eng("env_\(e)_decay", 1); eng("env_\(e)_sustain", 1); eng("env_\(e)_release", 0.5476)
