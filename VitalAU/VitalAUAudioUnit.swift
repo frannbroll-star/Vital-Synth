@@ -54,6 +54,37 @@ public class VitalAUAudioUnit: AUAudioUnit {
     /// Routings the user removed, so default wiring is not restored on reallocation.
     private var removedModulations: [(source: String, destination: String)] = []
     private let modLock = NSLock()
+    /// Engine parameters outside the AUParameterTree, by Vital name. Saved in fullState and
+    /// re-applied on allocation. Guarded by modLock.
+    private var engineExtras: [String: Float] = [:]
+
+    /// Always saved while an engine exists, even if the UI never wrote them.
+    private static let requiredExtras: [String] = {
+        var names: [String] = ["compressor_enabled_bands"]
+        for n in 1...3 {
+            names += ["osc_\(n)_distortion_type", "osc_\(n)_distortion_amount", "osc_\(n)_random_phase"]
+        }
+        for n in 1...2 { names += ["filter_\(n)_style", "filter_\(n)_keytrack"] }
+        for n in 1...8 { names += ["lfo_\(n)_sync", "lfo_\(n)_sync_type"] }
+        return names
+    }()
+
+    /// Names whose saved value comes from the AUParameterTree, never from engineExtras.
+    private static let treeOwnedNames: Set<String> = {
+        var names: [String] = ["volume", "portamento_time", "legato", "sample_on", "sample_level",
+                               "reverb_dry_wet", "delay_dry_wet", "chorus_dry_wet", "distortion_mix"]
+        for n in 1...3 {
+            names += ["on", "level", "pan", "transpose", "wave_frame",
+                      "unison_voices", "unison_detune", "phase"].map { "osc_\(n)_\($0)" }
+        }
+        for n in 1...2 {
+            names += ["cutoff", "resonance", "drive", "model", "blend"].map { "filter_\(n)_\($0)" }
+            names += ["attack", "decay", "sustain", "release"].map { "env_\(n)_\($0)" }
+        }
+        names += (1...8).map { "lfo_\($0)_frequency" }
+        names += (1...4).map { "macro_control_\($0)" }
+        return Set(names)
+    }()
     private let loadQueue = DispatchQueue(label: "com.vitalsynth.au.wavetableLoad", qos: .userInitiated)
     private lazy var _renderBlock: AUInternalRenderBlock = self.makeRenderBlock()
 
@@ -79,20 +110,21 @@ public class VitalAUAudioUnit: AUAudioUnit {
         try super.allocateRenderResources()
         let sr = outputBus.format.sampleRate
         let w  = VitalEngineWrapper(sampleRate: sr)
-        for (addr, val) in paramValues {
+        // Address order: 33–35 (wave frame) must win over 4/9/14 (waveform).
+        for (addr, val) in paramValues.sorted(by: { $0.key < $1.key }) {
             applyParam(addr: addr, value: val, to: w)
         }
-        // LFO routings are connected on demand: the engine has a limited number of
-        // modulation slots, so pre-connecting every LFO to every target would fill them.
-        let targetIdx = Int((paramValues[44] ?? 0).rounded())
-        let targetParam = lfoTargets[min(max(targetIdx, 0), lfoTargets.count - 1)]
-        applyLfo1(amount: paramValues[43] ?? 0.3, destination: targetParam, to: w)
-        _ = w.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0.5)
+        modLock.lock()
+        let extras = engineExtras
+        modLock.unlock()
+        applyExtras(extras, to: w)
+        wireDefaultModulations(on: w)
         replayModulations(on: w)
         wrapper = w
     }
 
     public override func deallocateRenderResources() {
+        _ = snapshotEngineExtras()   // keep them for the next engine
         wrapper = nil
         super.deallocateRenderResources()
     }
@@ -141,11 +173,44 @@ public class VitalAUAudioUnit: AUAudioUnit {
     // MARK: - Side-channel engine params (not in AUParameterTree)
 
     func setEngineParameter(_ name: String, value: Float) {
+        storeExtra(name, value)
         wrapper?.setParameter(name, value: value)
     }
 
     func getEngineParameter(_ name: String) -> Float {
-        wrapper?.getParameter(name) ?? 0
+        if let w = wrapper { return w.getParameter(name) }
+        modLock.lock()
+        defer { modLock.unlock() }
+        return engineExtras[name] ?? 0
+    }
+
+    private func storeExtra(_ name: String, _ value: Float) {
+        // "modulation_N_…" are slot-indexed; routings are saved by source/destination instead.
+        guard !Self.treeOwnedNames.contains(name), !name.hasPrefix("modulation_") else { return }
+        modLock.lock()
+        engineExtras[name] = value
+        modLock.unlock()
+    }
+
+    /// Stored extras, refreshed from the live engine when there is one.
+    private func snapshotEngineExtras() -> [String: Float] {
+        modLock.lock()
+        var extras = engineExtras
+        modLock.unlock()
+        guard let w = wrapper else { return extras }
+        for name in Set(extras.keys).union(Self.requiredExtras) {
+            extras[name] = w.getParameter(name)
+        }
+        modLock.lock()
+        engineExtras = extras
+        modLock.unlock()
+        return extras
+    }
+
+    private func applyExtras(_ extras: [String: Float], to w: VitalEngineWrapper) {
+        for (name, value) in extras {
+            w.setParameter(name, value: value)
+        }
     }
 
     // MARK: - Real-time MIDI from on-screen keyboard
@@ -171,7 +236,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
     }
 
     func setFilterOn(_ filterNum: Int, _ on: Bool) {
-        wrapper?.setParameter("filter_\(filterNum)_on", value: on ? 1 : 0)
+        setEngineParameter("filter_\(filterNum)_on", value: on ? 1 : 0)
     }
 
     func connectModulation(_ source: String, to destination: String, amount: Float) -> Bool {
@@ -287,6 +352,16 @@ public class VitalAUAudioUnit: AUAudioUnit {
         }
     }
 
+    /// Routings every new engine starts with, before the saved ones are replayed.
+    private func wireDefaultModulations(on w: VitalEngineWrapper) {
+        // LFO routings are connected on demand: the engine has a limited number of
+        // modulation slots, so pre-connecting every LFO to every target would fill them.
+        let targetIdx = Int((paramValues[44] ?? 0).rounded())
+        let targetParam = lfoTargets[min(max(targetIdx, 0), lfoTargets.count - 1)]
+        applyLfo1(amount: paramValues[43] ?? 0.3, destination: targetParam, to: w)
+        _ = w.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0.5)
+    }
+
     /// LFO 1 routing driven by the AUParameterTree (addresses 43 / 44).
     private func applyLfo1(amount: Float, destination: String, to w: VitalEngineWrapper) {
         if !isConnected("lfo_1", destination, in: w) {
@@ -340,6 +415,8 @@ public class VitalAUAudioUnit: AUAudioUnit {
         modLock.lock()
         userModulations.removeAll()
         removedModulations.removeAll()
+        // With a live engine the values are read back from it when saving.
+        if wrapper == nil { engineExtras.removeAll() }
         modLock.unlock()
         // Set first, so address 43 is not applied to the previous LFO 1 target.
         paramValues[43] = 0.3
@@ -650,9 +727,10 @@ public class VitalAUAudioUnit: AUAudioUnit {
         let name = (json["name"] as? String) ?? url.deletingPathExtension().lastPathComponent
         allNotesOff()
 
-        if let w = wrapper {
-            for (key, value) in settings where key != "wavetables" {
-                if let d = value as? Double { w.setParameter(key, value: Float(d)) }
+        for (key, value) in settings where key != "wavetables" {
+            if let d = value as? Double {
+                storeExtra(key, Float(d))
+                wrapper?.setParameter(key, value: Float(d))
             }
         }
 
@@ -952,20 +1030,87 @@ public class VitalAUAudioUnit: AUAudioUnit {
 
     // MARK: - State persistence
 
+    private static let modulationsKey = "vitalModulations"
+    private static let removedModulationsKey = "vitalRemovedModulations"
+    private static let engineExtrasKey = "vitalEngineParams"
+
+    /// Parameter tree values (keyed by address), matrix routings and side-channel
+    /// engine parameters, on top of the keys AUAudioUnit itself writes.
     public override var fullState: [String: Any]? {
         get {
-            var d: [String: Any] = [:]
+            var d: [String: Any] = super.fullState ?? [:]
             for (k, v) in paramValues { d["\(k)"] = v }
+            d[Self.engineExtrasKey] = snapshotEngineExtras()
+
+            modLock.lock()
+            let stored = userModulations
+            let removed = removedModulations
+            modLock.unlock()
+            d[Self.modulationsKey] = stored.map { m -> [String: Any] in
+                ["source": m.source, "destination": m.destination, "amount": m.amount,
+                 "bipolar": m.bipolar, "stereo": m.stereo, "bypass": m.bypass, "power": m.power]
+            }
+            d[Self.removedModulationsKey] = removed.map { m -> [String: String] in
+                ["source": m.source, "destination": m.destination]
+            }
             return d
         }
         set {
             guard let d = newValue else { return }
+            // States saved by earlier builds lack the AUAudioUnit keys.
+            if d["type"] != nil { super.fullState = d }
+
             for (ks, val) in d {
-                if let k = AUParameterAddress(ks), let v = val as? Float {
+                if let k = AUParameterAddress(ks), let v = (val as? NSNumber)?.floatValue {
                     paramValues[k] = v
-                    if let w = wrapper { applyParam(addr: k, value: v, to: w) }
                 }
             }
+            let extras = (d[Self.engineExtrasKey] as? [String: Any] ?? [:])
+                .compactMapValues { ($0 as? NSNumber)?.floatValue }
+            modLock.lock()
+            engineExtras.merge(extras) { _, new in new }
+            modLock.unlock()
+
+            if let w = wrapper {
+                for (addr, val) in paramValues.sorted(by: { $0.key < $1.key }) {
+                    applyParam(addr: addr, value: val, to: w)
+                }
+                applyExtras(extras, to: w)
+            }
+
+            // A state without routings (earlier builds) leaves the current ones alone.
+            guard let mods = d[Self.modulationsKey] as? [[String: Any]] else { return }
+            if let w = wrapper {
+                for m in engineModulations(w) {
+                    if let source = m["source"] as? String, let destination = m["destination"] as? String {
+                        w.disconnectModulation(source, from: destination)
+                    }
+                }
+                // Before the registry is replaced: this call also writes to it.
+                wireDefaultModulations(on: w)
+            }
+            let removed = d[Self.removedModulationsKey] as? [[String: Any]] ?? []
+            modLock.lock()
+            userModulations = mods.compactMap {
+                (m: [String: Any]) -> (source: String, destination: String, amount: Float,
+                                       bipolar: Bool, stereo: Bool, bypass: Bool, power: Float)? in
+                guard let source = m["source"] as? String,
+                      let destination = m["destination"] as? String else { return nil }
+                return (source: source, destination: destination,
+                        amount: (m["amount"] as? NSNumber)?.floatValue ?? Float(0),
+                        bipolar: (m["bipolar"] as? NSNumber)?.boolValue ?? false,
+                        stereo: (m["stereo"] as? NSNumber)?.boolValue ?? false,
+                        bypass: (m["bypass"] as? NSNumber)?.boolValue ?? false,
+                        power: (m["power"] as? NSNumber)?.floatValue ?? Float(0))
+            }
+            removedModulations = removed.compactMap {
+                (m: [String: Any]) -> (source: String, destination: String)? in
+                guard let source = m["source"] as? String,
+                      let destination = m["destination"] as? String else { return nil }
+                return (source: source, destination: destination)
+            }
+            modLock.unlock()
+            if let w = wrapper { replayModulations(on: w) }
         }
     }
 }
