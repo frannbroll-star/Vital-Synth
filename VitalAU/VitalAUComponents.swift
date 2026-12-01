@@ -2010,7 +2010,8 @@ struct FilterSection: View {
                         Spacer(minLength: 2)
                         knobColumn(percentLabel(drive)) {
                             VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive",
-                                      valueText: percentLabel(drive))
+                                      valueText: percentLabel(drive), minValue: 0, maxValue: 100, unit: "%",
+                                      textToValue: { Float($0 / 100.0) })
                         }
                         Spacer(minLength: 2)
                         knobColumn(percentLabel(blend)) {
@@ -2220,9 +2221,11 @@ struct ModulationSidePanel: View {
         return seconds < 10 ? String(format: "%.2f s", seconds) : String(format: "%.1f s", seconds)
     }
 
-    /// Seconds typed by the user → knob 0…1.
+    /// Number typed by the user → knob 0…1. Up to 32 it is seconds; above 32 it is
+    /// milliseconds, as in Serum ("246" → 0.246 s).
     private static func envTimeValue(seconds: Double, maxRaw: Float) -> Float {
-        Float(pow(max(0, seconds), 0.25)) / maxRaw
+        let s = seconds > 32 ? seconds / 1000 : seconds
+        return Float(pow(max(0, s), 0.25)) / maxRaw
     }
 
     private func envStages(_ i: Int) -> (
@@ -2387,11 +2390,8 @@ struct ModulationSidePanel: View {
                         }.buttonStyle(.plain)
                         Spacer(minLength: 0)
                     }
-                    HStack(spacing: 0) {
-                        VitalKnob(label: "RATE", value: Binding(
-                            get: { engine.lfoRates[safe: lfoTab] ?? 0.25 },
-                            set: { engine.setLfoRate(lfoTab, $0) }
-                        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_frequency")
+                    HStack(alignment: .top, spacing: 0) {
+                        lfoRateKnob
                         Spacer(minLength: 8)
                         VitalKnob(label: "PHASE", value: Binding(
                             get: { engine.lfoPhases[safe: lfoTab] ?? 0 },
@@ -2402,7 +2402,8 @@ struct ModulationSidePanel: View {
                             get: { engine.lfoAmounts[safe: lfoTab] ?? 0 },
                             set: { engine.setLfoAmount(lfoTab, $0) }
                         ), size: 32, color: VitalColors.modTeal)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 8)
+                        lfoSyncTypeSelector
                     }
                     .padding(.horizontal, 4)
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -2438,6 +2439,59 @@ struct ModulationSidePanel: View {
                 .padding(8)
             }
         }
+    }
+
+    /// RATE with its readout: Hz in SEC mode; otherwise the division (or KEY) that
+    /// actually sets the speed, since lfo_N_frequency is unused there.
+    private var lfoRateKnob: some View {
+        let rate = engine.lfoRates[safe: lfoTab] ?? 0.25
+        let sync = engine.lfoSyncs[safe: lfoTab] ?? 1
+        let isHz = sync == 0
+        let text: String
+        if isHz {
+            text = Self.lfoHzText(rate)
+        } else if sync == 4 {
+            text = "KEY"
+        } else {
+            let tempo = engine.lfoTempos[safe: lfoTab] ?? 8
+            let name = VitalAUViewModel.tempoNames[safe: tempo] ?? ""
+            text = name + (sync == 2 ? " D" : (sync == 3 ? " T" : ""))
+        }
+        let toValue: ((Double) -> Float)? = isHz
+            ? { hz in Float((log2(max(hz, 1.0 / 128.0)) + 7) / 16) }
+            : nil
+        return VitalKnob(label: "RATE", value: Binding(
+            get: { engine.lfoRates[safe: lfoTab] ?? 0.25 },
+            set: { engine.setLfoRate(lfoTab, $0) }
+        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_frequency",
+           valueText: text, minValue: isHz ? 0.0078125 : 0, maxValue: isHz ? 512 : 1,
+           unit: isHz ? "Hz" : "", showsValue: true, textToValue: toValue)
+    }
+
+    /// lfo_N_frequency is log2(Hz): knob 0…1 → 2^(-7…9).
+    private static func lfoHzText(_ knob: Float) -> String {
+        let hz = pow(2.0, Double(knob) * 16.0 - 7.0)
+        if hz < 1 { return String(format: "%.3f Hz", hz) }
+        if hz < 10 { return String(format: "%.2f Hz", hz) }
+        return String(format: hz < 100 ? "%.1f Hz" : "%.0f Hz", hz)
+    }
+
+    /// TRIG / ENV / FREE → lfo_N_sync_type 0 / 2 / 1.
+    private var lfoSyncTypeSelector: some View {
+        let current = engine.lfoSyncTypes[safe: lfoTab] ?? 0
+        return HStack(spacing: 2) {
+            ForEach([0, 2, 1], id: \.self) { type in
+                Button { engine.setLfoSyncType(lfoTab, type) } label: {
+                    Text(["TRIG", "FREE", "ENV"][type])
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundColor(current == type ? .black : VitalColors.labelText)
+                        .padding(.horizontal, 4).padding(.vertical, 3)
+                        .background(current == type ? VitalColors.modTeal : VitalColors.bodyHeading)
+                        .cornerRadius(2)
+                }.buttonStyle(.plain)
+            }
+        }
+        .fixedSize()
     }
 
     /// lfo_N_tempo — only meaningful when the LFO is in a tempo mode (TEMPO / DOT / TRIP).
