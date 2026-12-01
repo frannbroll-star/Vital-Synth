@@ -7,6 +7,9 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Color Theme
 
@@ -52,10 +55,96 @@ struct VitalKnob: View {
     var color: Color = VitalColors.accent
     /// Vital parameter name. When set, the knob accepts mod-source drops and shows a mod ring.
     var modDestination: String? = nil
+    /// Ready-made formatted value ("1.2 kHz", "250 ms"). Overrides the automatic text.
+    var valueText: String? = nil
+    /// Real range behind the 0…1 knob. The default 0…1 is shown and typed as 0–100 %.
+    var minValue: Float = 0
+    var maxValue: Float = 1
+    /// Unit suffix for real-range values ("st", "Hz", "s").
+    var unit: String = ""
+    /// Small monospaced value readout under the label (always visible).
+    var showsValue: Bool = false
+    /// Puts the readout on the same row as the label, for panels with no spare height.
+    var compactValue: Bool = false
+    /// Converts a number typed in the entry popover into a 0…1 knob value (custom mappings).
+    var textToValue: ((Double) -> Float)? = nil
 
-    @State private var startValue: Float = 0
+    @Environment(\.auModEngine) private var engine
+    @State private var dragStartValue: Float? = nil
+    @State private var isDragging = false
+    @State private var showEntry = false
+    @GestureState private var touching = false
 
     private var angle: Double { Double(value) * 270.0 - 135.0 }
+
+    private var isPercentRange: Bool { minValue == 0 && maxValue == 1 }
+
+    /// Text shown in the bubble and in the subtitle.
+    private var displayText: String {
+        if let valueText { return valueText }
+        if isPercentRange { return "\(Int((value * 100).rounded()))%" }
+        let real = minValue + value * (maxValue - minValue)
+        return Self.formatReal(real, low: minValue, high: maxValue, unit: unit)
+    }
+
+    private static func formatReal(_ v: Float, low: Float, high: Float, unit: String) -> String {
+        let span = abs(high - low)
+        let decimals = span >= 100 ? 0 : (span >= 10 ? 1 : 2)
+        let factor = pow(10.0, Double(decimals))
+        var rounded = (Double(v) * factor).rounded() / factor
+        if rounded == 0 { rounded = 0 }   // no "-0.0"
+        let body = String(format: low < 0 ? "%+.\(decimals)f" : "%.\(decimals)f", rounded)
+        return unit.isEmpty ? body : body + " " + unit
+    }
+
+    private var entryHint: String {
+        func g(_ x: Float) -> String { String(format: "%g", Double(x)) }
+        if textToValue == nil && isPercentRange { return "0 – 100 %" }
+        let range = "\(g(minValue)) … \(g(maxValue))"
+        return unit.isEmpty ? range : range + " " + unit
+    }
+
+    private func applyTyped(_ typed: Double) {
+        let normalized: Float
+        if let textToValue {
+            normalized = textToValue(typed)
+        } else if isPercentRange {
+            normalized = Float(typed / 100)
+        } else if maxValue != minValue {
+            normalized = (Float(typed) - minValue) / (maxValue - minValue)
+        } else {
+            return
+        }
+        guard normalized.isFinite else { return }
+        dragStartValue = nil
+        value = max(0, min(1, normalized))
+    }
+
+    private var subtitle: some View {
+        Text(displayText)
+            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+            .foregroundColor(VitalColors.bodyText.opacity(0.85))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(height: 11)
+    }
+
+    @ViewBuilder
+    private var caption: some View {
+        if showsValue && compactValue && !label.isEmpty {
+            HStack(spacing: 3) {
+                VitalKnobLabel(label)
+                subtitle
+            }
+        } else {
+            if !label.isEmpty {
+                VitalKnobLabel(label)
+            }
+            if showsValue {
+                subtitle
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 4) {
@@ -80,22 +169,270 @@ struct VitalKnob: View {
                     .rotationEffect(.degrees(angle))
             }
             .frame(width: size, height: size)
+            .background(
+                KnobBubbleAnchor(isActive: isDragging, name: label, value: displayText, color: color)
+                    .allowsHitTesting(false)
+            )
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
                     .onChanged { g in
-                        let delta = Float(-g.translation.height / 200)
-                        value = max(0, min(1, startValue + delta))
+                        // Always start from the live value: it may have been typed or loaded.
+                        if dragStartValue == nil { dragStartValue = value }
+                        if !isDragging && (abs(g.translation.height) > 2 || abs(g.translation.width) > 2) {
+                            isDragging = true
+                        }
+                        if g.translation.height != 0 {
+                            let delta = Float(-g.translation.height / 200)
+                            value = max(0, min(1, (dragStartValue ?? value) + delta))
+                        }
                     }
-                    .onEnded { _ in startValue = value }
+                    .onEnded { _ in
+                        dragStartValue = nil
+                        isDragging = false
+                    }
             )
-            .modifier(KnobModRingModifier(destination: modDestination, value: value, size: size))
-            if !label.isEmpty {
-                VitalKnobLabel(label)
+            .onChange(of: touching) { isTouching in
+                // GestureState resets on cancel too, so the bubble can never stay stuck.
+                if !isTouching {
+                    dragStartValue = nil
+                    isDragging = false
+                }
             }
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded {
+                    guard engine?.armedModSource == nil else { return }
+                    isDragging = false
+                    showEntry = true
+                }
+            )
+            .popover(isPresented: $showEntry) {
+                KnobValueEntry(
+                    title: label.isEmpty ? "VALOR" : label,
+                    current: displayText,
+                    hint: entryHint,
+                    allowsNegative: minValue < 0,
+                    accent: color,
+                    onApply: { typed in
+                        applyTyped(typed)
+                        showEntry = false
+                    },
+                    onCancel: { showEntry = false }
+                )
+            }
+            .modifier(KnobModRingModifier(destination: modDestination, value: value, size: size))
+            caption
         }
         .modifier(KnobModDropModifier(destination: modDestination))
     }
 }
+
+// MARK: - Knob: exact value entry (double tap)
+
+private struct KnobValueEntry: View {
+    let title: String
+    let current: String
+    let hint: String
+    let allowsNegative: Bool
+    let accent: Color
+    let onApply: (Double) -> Void
+    let onCancel: () -> Void
+
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private func apply() {
+        let cleaned = text
+            .replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "%", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let typed = Double(cleaned), typed.isFinite else {
+            onCancel()
+            return
+        }
+        onApply(typed)
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 9, weight: .bold))
+                .tracking(1)
+                .foregroundColor(VitalColors.labelText)
+            TextField(current, text: $text)
+                .focused($focused)
+                .multilineTextAlignment(.center)
+                .textFieldStyle(.plain)
+                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                .foregroundColor(accent)
+                .padding(.vertical, 8)
+                .background(VitalColors.widgetBg)
+                .cornerRadius(6)
+                #if os(iOS)
+                .keyboardType(allowsNegative ? .numbersAndPunctuation : .decimalPad)
+                #endif
+                .onSubmit { apply() }
+            Text(hint)
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundColor(VitalColors.labelText)
+            HStack(spacing: 8) {
+                Button(action: onCancel) {
+                    Text("CANCELAR")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(VitalColors.labelText)
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        .background(VitalColors.bodyHeading)
+                        .cornerRadius(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button(action: apply) {
+                    Text("APLICAR")
+                        .font(.system(size: 9, weight: .black))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        .background(accent)
+                        .cornerRadius(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .frame(width: 210)
+        .background(VitalColors.background)
+        .onAppear { DispatchQueue.main.async { focused = true } }
+    }
+}
+
+// MARK: - Knob: floating value bubble
+
+#if canImport(UIKit)
+
+/// Dark capsule with a glowing border. Lives in the UIWindow, so no SwiftUI clip
+/// (rounded panels, ScrollViews) can cut it off.
+private final class KnobBubbleView: UIView {
+    private let nameLabel = UILabel()
+    private let valueLabel = UILabel()
+    private let padH: CGFloat = 14
+    private let padV: CGFloat = 6
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isHidden = true
+        backgroundColor = UIColor(white: 0.06, alpha: 0.96)
+        layer.borderWidth = 1.5
+        layer.shadowOpacity = 0.6
+        layer.shadowRadius = 8
+        layer.shadowOffset = .zero
+        nameLabel.font = UIFont.systemFont(ofSize: 8, weight: .bold)
+        nameLabel.textColor = UIColor(white: 0.66, alpha: 1)
+        nameLabel.textAlignment = .center
+        valueLabel.font = UIFont.monospacedSystemFont(ofSize: 16, weight: .bold)
+        valueLabel.textColor = .white
+        valueLabel.textAlignment = .center
+        addSubview(nameLabel)
+        addSubview(valueLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func configure(name: String, value: String, color: UIColor) {
+        nameLabel.text = name
+        nameLabel.isHidden = name.isEmpty
+        valueLabel.text = value
+        layer.borderColor = color.cgColor
+        layer.shadowColor = color.cgColor
+        let nameSize: CGSize = nameLabel.isHidden ? CGSize.zero : nameLabel.intrinsicContentSize
+        let valueSize = valueLabel.intrinsicContentSize
+        let width = max(max(nameSize.width, valueSize.width) + padH * 2, 60)
+        let gap: CGFloat = nameLabel.isHidden ? 0 : 1
+        let height = nameSize.height + gap + valueSize.height + padV * 2
+        bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        nameLabel.frame = CGRect(x: 0, y: padV, width: width, height: nameSize.height)
+        valueLabel.frame = CGRect(x: 0, y: padV + nameSize.height + gap, width: width, height: valueSize.height)
+        layer.cornerRadius = height / 2
+    }
+}
+
+/// One bubble shared by every knob.
+private final class KnobBubbleLayer {
+    static let shared = KnobBubbleLayer()
+
+    private let bubble = KnobBubbleView(frame: .zero)
+    private weak var owner: UIView?
+
+    /// The bubble floats 60 pt above the knob so the finger never covers the reading.
+    func show(owner: UIView, name: String, value: String, color: UIColor) {
+        guard let window = owner.window else { return }
+        self.owner = owner
+        bubble.configure(name: name, value: value, color: color)
+        if bubble.superview !== window { window.addSubview(bubble) }
+        window.bringSubviewToFront(bubble)
+
+        let anchor = owner.convert(owner.bounds, to: window)
+        let size = bubble.bounds.size
+        let lift: CGFloat = 60
+        var centerY = anchor.minY - lift
+        if centerY - size.height / 2 < window.safeAreaInsets.top + 4 {
+            centerY = anchor.maxY + lift   // no room above: flip below
+        }
+        let minX = size.width / 2 + 4
+        let maxX = window.bounds.width - size.width / 2 - 4
+        let centerX = maxX >= minX ? min(max(anchor.midX, minX), maxX) : window.bounds.midX
+        bubble.center = CGPoint(x: centerX, y: centerY)
+        bubble.isHidden = false
+    }
+
+    func hide(owner: UIView) {
+        guard self.owner === owner else { return }
+        self.owner = nil
+        bubble.isHidden = true
+    }
+}
+
+private final class KnobBubbleAnchorView: UIView {
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { KnobBubbleLayer.shared.hide(owner: self) }
+    }
+}
+
+private struct KnobBubbleAnchor: UIViewRepresentable {
+    let isActive: Bool
+    let name: String
+    let value: String
+    let color: Color
+
+    func makeUIView(context: Context) -> KnobBubbleAnchorView {
+        let view = KnobBubbleAnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: KnobBubbleAnchorView, context: Context) {
+        if isActive {
+            KnobBubbleLayer.shared.show(owner: uiView, name: name, value: value, color: UIColor(color))
+        } else {
+            KnobBubbleLayer.shared.hide(owner: uiView)
+        }
+    }
+}
+
+#else
+
+private struct KnobBubbleAnchor: View {
+    let isActive: Bool
+    let name: String
+    let value: String
+    let color: Color
+
+    var body: some View { Color.clear }
+}
+
+#endif
 
 // MARK: - Modulation: drag & drop + knob rings
 
@@ -1051,8 +1388,10 @@ struct OscillatorSection: View {
                 .background(VitalColors.bodyHeading)
 
             VStack(spacing: 4) {
-                VitalKnob(label: "LEVEL", value: $level, size: knobSize, color: VitalColors.accent, modDestination: modName("level"))
-                VitalKnob(label: "PAN", value: $pan, size: knobSize, color: VitalColors.accent, modDestination: modName("pan"))
+                VitalKnob(label: "LEVEL", value: $level, size: knobSize, color: VitalColors.accent, modDestination: modName("level"),
+                          showsValue: true, compactValue: true)
+                VitalKnob(label: "PAN", value: $pan, size: knobSize, color: VitalColors.accent, modDestination: modName("pan"),
+                          minValue: -100, maxValue: 100, showsValue: true, compactValue: true)
             }
             .padding(.top, 6)
 
@@ -1308,7 +1647,8 @@ struct OscillatorSection: View {
 
             typeBrowser(names: distortionNames, selected: $distortionType, color: VitalColors.warmOrange)
                 .padding(.top, 4)
-            VitalKnob(label: "AMT", value: $distortionAmount, size: knobSize, color: VitalColors.warmOrange, modDestination: modName("distortion_amount"))
+            VitalKnob(label: "AMT", value: $distortionAmount, size: knobSize, color: VitalColors.warmOrange, modDestination: modName("distortion_amount"),
+                      valueText: percentLabel(distortionAmount))
                 .padding(.top, 4)
             Text(percentLabel(distortionAmount))
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -1479,10 +1819,11 @@ struct SampleSection: View {
                 HStack(spacing: 14) {
                     VitalKnob(label: "LEVEL", value: Binding(
                         get: { engine.sampleLevel }, set: { engine.setSampleLevel($0) }
-                    ), size: 36, color: VitalColors.accent, modDestination: "sample_level")
+                    ), size: 36, color: VitalColors.accent, modDestination: "sample_level", showsValue: true)
                     VitalKnob(label: "PAN", value: Binding(
                         get: { engine.samplePan }, set: { engine.setSamplePan($0) }
-                    ), size: 36, color: VitalColors.accent, modDestination: "sample_pan")
+                    ), size: 36, color: VitalColors.accent, modDestination: "sample_pan",
+                       minValue: -100, maxValue: 100, showsValue: true)
                     Button {
                         engine.setSampleLoop(!engine.sampleLoop)
                     } label: {
@@ -1596,6 +1937,13 @@ private func cutoffLabel(_ v: Float) -> String {
     return String(format: "%.1f kHz", hz / 1000)
 }
 
+/// Inverse of `cutoffLabel`: Hz typed by the user → knob 0…1.
+private func cutoffKnobValue(fromHz hz: Double) -> Float {
+    let clamped = min(20000, max(20, hz))
+    let note = 69 + 12 * log2(clamped / 440)
+    return Float(min(1, max(0, (note - 8) / 128)))
+}
+
 /// KEYTRK knob 0…1 → −100 % … +100 %.
 private func keytrackLabel(_ v: Float) -> String { percentLabel(v * 2 - 1) }
 
@@ -1650,24 +1998,30 @@ struct FilterSection: View {
                         .opacity(isOn ? 1 : 0.45)
                     HStack(alignment: .top, spacing: 0) {
                         knobColumn(cutoffLabel(cutoff)) {
-                            VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff")
+                            VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff",
+                                      valueText: cutoffLabel(cutoff), minValue: 20, maxValue: 20000, unit: "Hz",
+                                      textToValue: { cutoffKnobValue(fromHz: $0) })
                         }
                         Spacer(minLength: 2)
                         knobColumn(percentLabel(resonance)) {
-                            VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance")
+                            VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance",
+                                      valueText: percentLabel(resonance))
                         }
                         Spacer(minLength: 2)
                         knobColumn(percentLabel(drive)) {
-                            VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive")
+                            VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive",
+                                      valueText: percentLabel(drive))
                         }
                         Spacer(minLength: 2)
                         knobColumn(percentLabel(blend)) {
-                            VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend")
+                            VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend",
+                                      valueText: percentLabel(blend))
                         }
                         if let keytrack {
                             Spacer(minLength: 2)
                             knobColumn(keytrackLabel(keytrack.wrappedValue)) {
-                                VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack")
+                                VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack",
+                                          valueText: keytrackLabel(keytrack.wrappedValue), minValue: -100, maxValue: 100, unit: "%")
                             }
                         }
                         Spacer(minLength: 0)
@@ -1817,29 +2171,35 @@ struct ModulationSidePanel: View {
                         color: VitalColors.modTeal
                     )
                     .frame(height: 78)
-                    .overlay(alignment: .topTrailing) {
-                        Text(String(format: "CURVE %+.1f", engine.envDecayPower[safe: envTab] ?? 0))
-                            .font(.system(size: 7, weight: .bold, design: .monospaced))
-                            .foregroundColor(VitalColors.labelText)
-                            .padding(.horizontal, 4).padding(.vertical, 2)
-                            .allowsHitTesting(false)
-                    }
 
                     HStack(spacing: 0) {
-                        VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_attack")
+                        VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_attack",
+                                  valueText: Self.envTimeText(stages.attack.wrappedValue, maxRaw: Self.envTimeMax),
+                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
+                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
                         Spacer(minLength: 4)
-                        VitalKnob(label: "HLD", value: stages.hold, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_hold")
+                        VitalKnob(label: "HLD", value: stages.hold, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_hold",
+                                  valueText: Self.envTimeText(stages.hold.wrappedValue, maxRaw: Self.envHoldMax),
+                                  minValue: 0, maxValue: 4, unit: "s", showsValue: true,
+                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envHoldMax) })
                         Spacer(minLength: 4)
-                        VitalKnob(label: "DEC", value: stages.decay, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_decay")
+                        VitalKnob(label: "DEC", value: stages.decay, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_decay",
+                                  valueText: Self.envTimeText(stages.decay.wrappedValue, maxRaw: Self.envTimeMax),
+                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
+                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
                         Spacer(minLength: 4)
-                        VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_sustain")
+                        VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_sustain",
+                                  showsValue: true)
                         Spacer(minLength: 4)
-                        VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_release")
+                        VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_release",
+                                  valueText: Self.envTimeText(stages.release.wrappedValue, maxRaw: Self.envTimeMax),
+                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
+                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
                         Spacer(minLength: 4)
                         VitalKnob(label: "CURVE", value: Binding(
                             get: { min(1, max(0, ((engine.envDecayPower[safe: envTab] ?? 0) + 6) / 12)) },
                             set: { engine.setEnvDecayPower(envTab, $0 * 12 - 6) }
-                        ), size: 34, color: VitalColors.warmOrange)
+                        ), size: 34, color: VitalColors.warmOrange, minValue: -6, maxValue: 6, showsValue: true)
                     }
                     .padding(.horizontal, 4)
                 }
@@ -1852,6 +2212,18 @@ struct ModulationSidePanel: View {
     /// i.e. up to ~32 s), hold raw 0…1.41421. Knobs stay normalised 0…1.
     private static let envTimeMax: Float = 2.37842
     private static let envHoldMax: Float = 1.4142135
+
+    /// Knob 0…1 → real stage time (raw⁴ seconds), e.g. "250 ms" or "1.20 s".
+    private static func envTimeText(_ knob: Float, maxRaw: Float) -> String {
+        let seconds = pow(Double(knob) * Double(maxRaw), 4)
+        if seconds < 1 { return "\(Int((seconds * 1000).rounded())) ms" }
+        return seconds < 10 ? String(format: "%.2f s", seconds) : String(format: "%.1f s", seconds)
+    }
+
+    /// Seconds typed by the user → knob 0…1.
+    private static func envTimeValue(seconds: Double, maxRaw: Float) -> Float {
+        Float(pow(max(0, seconds), 0.25)) / maxRaw
+    }
 
     private func envStages(_ i: Int) -> (
         attack: Binding<Float>, hold: Binding<Float>,
@@ -2205,7 +2577,7 @@ struct AdvancedTab: View {
                         VitalKnob(label: "PB RANGE", value: Binding(
                             get: { engine.pitchBendRange / 48 },
                             set: { engine.setPitchBendRange($0 * 48) }
-                        ), size: 34, color: VitalColors.warmOrange)
+                        ), size: 34, color: VitalColors.warmOrange, minValue: 0, maxValue: 48, unit: "st")
 
                         VStack(spacing: 4) {
                             Text("OVERSAMPLE")
@@ -2295,7 +2667,8 @@ struct AdvancedTab: View {
                         VitalKnob(label: "DET RANGE", value: Binding(
                             get: { engine.oscDetuneRange[i] / 48 },
                             set: { engine.setOscDetuneRange(i, $0 * 48) }
-                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_range")
+                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_range",
+                           minValue: 0, maxValue: 48, unit: "st")
                         stackStylePicker(i)
                     }
                     .padding(12)
