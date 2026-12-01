@@ -176,6 +176,8 @@ final class VitalAUViewModel: ObservableObject {
     @Published var lfoRates: [Float] = Array(repeating: 0.25, count: 8)
     @Published var lfoPhases: [Float] = Array(repeating: 0, count: 8)
     @Published var lfoSyncs: [Int] = Array(repeating: 1, count: 8)
+    /// lfo_N_sync_type: 0 = Trigger, 1 = Sync, 2 = Envelope, 3 = Sustain Envelope.
+    @Published var lfoSyncTypes: [Int] = Array(repeating: 0, count: 8)
     @Published var lfoAmounts: [Float] = [0.3, 0, 0, 0, 0, 0, 0, 0]
     @Published var lfoTargets: [Int] = Array(repeating: 0, count: 8)
     @Published var lfo1Rate: Float = 0.25
@@ -589,6 +591,7 @@ final class VitalAUViewModel: ObservableObject {
         for n in 0..<8 {
             lfoPhases[n] = g("lfo_\(n + 1)_phase")
             lfoSyncs[n] = i("lfo_\(n + 1)_sync")
+            lfoSyncTypes[n] = i("lfo_\(n + 1)_sync_type")
             lfoTempos[n] = min(max(i("lfo_\(n + 1)_tempo"), 0), Self.tempoNames.count - 1)
         }
         for n in 0..<4 {
@@ -660,6 +663,8 @@ final class VitalAUViewModel: ObservableObject {
     /// Distortion types 7, 8 and 9 are the FM modes.
     static let fmDistortionTypes: Set<Int> = [7, 8, 9]
     static let serumFMScale: Float = 0.70
+    /// Extra travel of matrix modulation into an AMT in FM mode (knob position is unaffected).
+    static let serumFMModGain: Float = 2.4
 
     /// Exact Serum curve: sign(u) * |u|^2 * 0.70
     static func serumFMCurve(_ u: Float) -> Float {
@@ -709,11 +714,13 @@ final class VitalAUViewModel: ObservableObject {
 
     /// Serum adds the matrix amount on top of the AMT knob position and then applies the FM
     /// curve, so the engine receives the incremental difference:
-    /// serumFMCurve(clamp(u + ui)) - serumFMCurve(u)   (same formula for ui >= 0 and ui < 0).
+    /// (serumFMCurve(clamp(u + ui)) - serumFMCurve(u)) * serumFMModGain, clamped to -1…1
+    /// (same formula for ui >= 0 and ui < 0).
     private func engineModAmount(_ ui: Float, destination: String) -> Float {
         guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return ui }
         let u = distortionAmountFor(osc: osc)
-        return Self.serumFMCurve(max(0, min(1, u + ui))) - Self.serumFMCurve(u)
+        let delta = Self.serumFMCurve(max(0, min(1, u + ui))) - Self.serumFMCurve(u)
+        return max(-1, min(1, delta * Self.serumFMModGain))
     }
 
     /// Inverse of `engineModAmount` for the current knob position `u`.
@@ -721,7 +728,8 @@ final class VitalAUViewModel: ObservableObject {
         guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return engineValue }
         if engineValue == 0 { return 0 }
         let u = distortionAmountFor(osc: osc)
-        let target = max(0, min(Self.serumFMScale, Self.serumFMCurve(u) + engineValue))
+        let delta = engineValue / Self.serumFMModGain
+        let target = max(0, min(Self.serumFMScale, Self.serumFMCurve(u) + delta))
         let ui = Self.serumFMInverse(target) - u
         return abs(ui) < 0.00001 ? 0 : ui
     }
@@ -1188,6 +1196,11 @@ final class VitalAUViewModel: ObservableObject {
         lfoSyncs[index] = v
         eng("lfo_\(index + 1)_sync", Float(v))
     }
+    func setLfoSyncType(_ index: Int, _ v: Int) {
+        guard (0..<8).contains(index) else { return }
+        lfoSyncTypes[index] = v
+        eng("lfo_\(index + 1)_sync_type", Float(v))
+    }
     func setLfoAmount(_ index: Int, _ v: Float) {
         guard (0..<8).contains(index) else { return }
         lfoAmounts[index] = v
@@ -1527,9 +1540,15 @@ final class VitalAUViewModel: ObservableObject {
             else if let d = dict["amount"] as? Double { amount = Float(d) }
             else if let n = dict["amount"] as? NSNumber { amount = n.floatValue }
             else { amount = 0 }
+            // The clamps make several on-screen values share one engine value: keep the
+            // current row's value while it still produces what the engine reports.
+            let kept = modConnections.first {
+                $0.source == source && $0.destination == destination
+                    && abs(engineModAmount($0.amount, destination: destination) - amount) < 0.00001
+            }?.amount
             return ModConnection(
                 source: source, destination: destination,
-                amount: uiModAmount(amount, destination: destination),
+                amount: kept ?? uiModAmount(amount, destination: destination),
                 bipolar: (dict["bipolar"] as? NSNumber)?.boolValue ?? false,
                 stereo: (dict["stereo"] as? NSNumber)?.boolValue ?? false,
                 bypass: (dict["bypass"] as? NSNumber)?.boolValue ?? false,
@@ -1614,7 +1633,7 @@ final class VitalAUViewModel: ObservableObject {
         env5Attack = 0; env5Hold = 0; env5Decay = 1; env5Sustain = 1; env5Release = 0.5476
         env6Attack = 0; env6Hold = 0; env6Decay = 1; env6Sustain = 1; env6Release = 0.5476
         for i in 0..<8 {
-            setLfoPhase(i, 0); setLfoSync(i, 1); setLfoTarget(i, 0)
+            setLfoPhase(i, 0); setLfoSync(i, 1); setLfoSyncType(i, 0); setLfoTarget(i, 0)
             setLfoAmount(i, i == 0 ? 0.3 : 0)
         }
         for i in 0..<4 { setRandomStyle(i, 0); setRandomRate(i, 0.5) }
