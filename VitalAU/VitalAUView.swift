@@ -109,7 +109,7 @@ final class VitalAUViewModel: ObservableObject {
     @Published var filter1Blend: Float = 0
     @Published var filter1Style = 0
 
-    @Published var filter2On = true
+    @Published var filter2On: Bool = false
     @Published var filter2Cutoff: Float = 100
     @Published var filter2Resonance: Float = 0.5
     @Published var filter2Drive: Float = 0
@@ -655,6 +655,7 @@ final class VitalAUViewModel: ObservableObject {
     /// Called when the editor appears: the engine may not have existed at init time.
     func syncFromEngine() {
         loadFromAU()
+        if au.renderResourcesAllocated { for s in ["osc1", "osc2", "osc3", "sample"] { syncFilterInputs(s, destination: destination(of: s)) } }
         for n in 0..<3 { refreshDisplayFrames(oscillatorIndex: n) }
     }
 
@@ -1609,8 +1610,8 @@ final class VitalAUViewModel: ObservableObject {
         setFilter1Style(0); setFilter2Style(0)
         setFilter1Blend(0); setFilter2Blend(0)
         setSampleDestination(3); setFilter2FromFilter1(false)
-        au.setFilterOn(1, true); au.setFilterOn(2, true)
-        filter1On = true; filter2On = true
+        au.setFilterOn(1, true); au.setFilterOn(2, false)
+        filter1On = true; filter2On = false
         osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
         osc1WavetableName = "Init"; osc2WavetableName = "Init"; osc3WavetableName = "Init"
         sampleDisplayFrames = []
@@ -1655,6 +1656,7 @@ final class VitalAUViewModel: ObservableObject {
         currentPatch = "Init"
         refreshSampleDisplay()
         refreshModulations()
+        for s in ["osc1", "osc2", "osc3", "sample"] { syncFilterInputs(s, destination: destination(of: s)) }
     }
 
     func loadWavetable(from url: URL, oscillatorIndex: Int) {
