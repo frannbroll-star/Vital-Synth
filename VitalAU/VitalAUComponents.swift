@@ -176,6 +176,104 @@ private struct ModSourceDropDelegate: DropDelegate {
     }
 }
 
+// MARK: - Modulation: Tap-to-Assign (finger, no mouse)
+
+/// Double tap or long press on a source label arms it.
+private struct AUModTapArmModifier: ViewModifier {
+    let source: String
+    @Environment(\.auModEngine) private var engine
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(TapGesture(count: 2).onEnded { engine?.armModSource(source) })
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+                engine?.armModSource(source)
+            })
+    }
+}
+
+extension View {
+    func modTapArm(_ source: String) -> some View {
+        modifier(AUModTapArmModifier(source: source))
+    }
+}
+
+/// Small LINK button: the most reliable way to arm a source by touch.
+struct AUModLinkButton: View {
+    let source: String
+    var compact: Bool = false
+    @Environment(\.auModEngine) private var engine
+
+    var body: some View {
+        Button { engine?.armModSource(source) } label: {
+            Group {
+                if compact {
+                    Image(systemName: "link")
+                        .font(.system(size: 8, weight: .black))
+                        .frame(width: 18, height: 18)
+                } else {
+                    Text("LINK")
+                        .font(.system(size: 8, weight: .black))
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                }
+            }
+            .foregroundColor(.black)
+            .background(VitalColors.modRing)
+            .cornerRadius(3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Green banner shown while a source is armed.
+struct AUModAssignBanner: View {
+    let source: String
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Toca una perilla para conectar \(AUModSourceDrag.longName(source))")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(.black)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Button(action: onCancel) {
+                Text("Cancelar")
+                    .font(.system(size: 12, weight: .black))
+                    .foregroundColor(VitalColors.modRing)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black)
+                    .cornerRadius(4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(VitalColors.modRing)
+        .cornerRadius(6)
+        .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
+        .padding(.horizontal, 8)
+    }
+}
+
+/// Covers a knob while a source is armed: one tap connects it, without moving the knob.
+private struct AUModAssignOverlay: View {
+    @ObservedObject var engine: VitalAUViewModel
+    let destination: String
+
+    var body: some View {
+        if engine.armedModSource != nil {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(VitalColors.modRing.opacity(0.18))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(VitalColors.modRing, lineWidth: 1.5))
+                .padding(-3)
+                .contentShape(Rectangle())
+                .onTapGesture { engine.assignArmedModulation(to: destination) }
+        }
+    }
+}
+
 private struct KnobModDropModifier: ViewModifier {
     let destination: String?
     @Environment(\.auModEngine) private var engine
@@ -190,6 +288,7 @@ private struct KnobModDropModifier: ViewModifier {
                         .padding(-3)
                         .allowsHitTesting(false)
                 )
+                .overlay(AUModAssignOverlay(engine: engine, destination: destination))
                 .onDrop(of: [UTType.utf8PlainText], delegate: ModSourceDropDelegate(
                     isTargeted: $isTargeted,
                     onSource: { source in
@@ -1511,8 +1610,10 @@ struct ModulationSidePanel: View {
                                 .cornerRadius(2)
                         }.buttonStyle(.plain)
                         .modSourceDrag("env_\(i + 1)")
+                        .modTapArm("env_\(i + 1)")
                     }
                     Spacer()
+                    AUModLinkButton(source: "env_\(envTab + 1)")
                 }
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(VitalColors.bodyHeading)
@@ -1627,6 +1728,7 @@ struct ModulationSidePanel: View {
     private var lfoPanel: some View {
         sectionChrome {
             VStack(spacing: 0) {
+                HStack(spacing: 4) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
                         ForEach(0..<8, id: \.self) { i in
@@ -1639,8 +1741,11 @@ struct ModulationSidePanel: View {
                                     .cornerRadius(2)
                             }.buttonStyle(.plain)
                             .modSourceDrag("lfo_\(i + 1)")
+                            .modTapArm("lfo_\(i + 1)")
                         }
                     }
+                }
+                    AUModLinkButton(source: "lfo_\(lfoTab + 1)")
                 }
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(VitalColors.bodyHeading)
@@ -1793,8 +1898,10 @@ struct ModulationSidePanel: View {
                                 .cornerRadius(2)
                         }.buttonStyle(.plain)
                         .modSourceDrag("random_\(i + 1)")
+                        .modTapArm("random_\(i + 1)")
                     }
                     Spacer()
+                    AUModLinkButton(source: "random_\(randomTab + 1)")
                 }
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(VitalColors.bodyHeading)
@@ -2035,6 +2142,8 @@ struct ModConnection: Identifiable, Equatable {
     var power: Float = 0
     var index: Int = 0
 
+    var routeKey: String { source + ">" + destination }
+
     /// "+50 %" label used by the knob rings.
     var amountPercentText: String {
         let p = Int((amount * 100).rounded())
@@ -2049,6 +2158,7 @@ struct AUModMatrixView: View {
     @State private var addSource = "lfo_1"
     @State private var addDest = "filter_1_cutoff"
     @State private var filterText = ""
+    @State private var scrollTarget: String? = nil
 
     private var sources: [String] {
         engine.modulationSources.isEmpty ? Self.fallbackSources : engine.modulationSources
@@ -2070,10 +2180,12 @@ struct AUModMatrixView: View {
         VStack(spacing: 0) {
             header
             columnLabels
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    ForEach(filteredConnections) { conn in
+                    ForEach(filteredConnections, id: \.routeKey) { conn in
                         AUModMatrixRow(engine: engine, connection: conn)
+                            .id(conn.routeKey)
                     }
                     if engine.modConnections.isEmpty {
                         Text("No modulation connections — add one below")
@@ -2084,6 +2196,14 @@ struct AUModMatrixView: View {
                     }
                 }
                 .padding(8)
+            }
+            .onChange(of: scrollTarget) { target in
+                guard let target else { return }
+                DispatchQueue.main.async {
+                    withAnimation { proxy.scrollTo(target, anchor: .center) }
+                    scrollTarget = nil
+                }
+            }
             }
             addBar
         }
@@ -2162,7 +2282,9 @@ struct AUModMatrixView: View {
             .frame(maxWidth: .infinity)
 
             Button {
+                filterText = ""   // a filter must not hide the new row
                 engine.addModulation(source: addSource, destination: addDest, amount: 0.5)
+                scrollTarget = addSource + ">" + addDest
             } label: {
                 Text("ADD")
                     .font(.system(size: 11, weight: .bold))
