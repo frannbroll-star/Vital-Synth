@@ -1510,6 +1510,82 @@ struct SampleSection: View {
 
 // MARK: - Filter section
 
+/// Serum-style slope / type, expressed with Vital's filter_N_style + filter_N_blend.
+enum FilterSlope: Int, CaseIterable, Identifiable {
+    case low6, low12, low18, low24, notch, band
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .low6:  return "Low 6"
+        case .low12: return "Low 12"
+        case .low18: return "Low 18"
+        case .low24: return "Low 24"
+        case .notch: return "Notch"
+        case .band:  return "Band"
+        }
+    }
+
+    /// Vital filter_N_style: 0 = 12 dB, 1 = 24 dB, 2 = Notch Blend, 4 = B/P/N.
+    var style: Int {
+        switch self {
+        case .low6, .low12:  return 0
+        case .low18, .low24: return 1
+        case .notch:         return 2
+        case .band:          return 4
+        }
+    }
+
+    /// BLEND value applied when the type is chosen (the knob stays editable).
+    var presetBlend: Float {
+        switch self {
+        case .low6:  return 0.35   // soft push toward band-pass: gentler high roll-off
+        case .notch: return 1.0    // centre of Notch Blend
+        default:     return 0      // pure low-pass, or pure band in B/P/N
+        }
+    }
+
+    /// Semitones added to the engine cutoff only (MG Low 18 match).
+    var cutoffOffset: Float { self == .low18 ? 2.5 : 0 }
+
+    /// Engine cutoff (MIDI note, 8…136) for the value shown on the panel.
+    func engineCutoff(_ panelCutoff: Float) -> Float {
+        min(136, panelCutoff + cutoffOffset)
+    }
+
+    /// Best label for a style read from the engine or a .vital file.
+    static func inferred(fromStyle style: Int) -> FilterSlope? {
+        switch style {
+        case 0: return .low12
+        case 1: return .low24
+        case 2: return .notch
+        case 4: return .band
+        default: return nil
+        }
+    }
+}
+
+/// One routing button (O1 / O2 / O3 / SMP / F1) in a filter panel.
+struct FilterInputButton: Identifiable {
+    let label: String
+    let isOn: Bool
+    let toggle: () -> Void
+
+    var id: String { label }
+}
+
+/// 0…1 knob position → "20 Hz" … "20.0 kHz" (cutoff note = 8 + 128 * v).
+private func cutoffLabel(_ v: Float) -> String {
+    let note = Double(v) * 128 + 8
+    let hz = min(20000, max(20, 440 * pow(2, (note - 69) / 12)))
+    if hz < 999.5 { return "\(Int(hz.rounded())) Hz" }
+    return String(format: "%.1f kHz", hz / 1000)
+}
+
+/// KEYTRK knob 0…1 → −100 % … +100 %.
+private func keytrackLabel(_ v: Float) -> String { percentLabel(v * 2 - 1) }
+
 struct FilterSection: View {
     var filterNumber: Int = 1
     var accentColor: Color = VitalColors.warmOrange
@@ -1522,6 +1598,10 @@ struct FilterSection: View {
     var knobSize: CGFloat = 32
     /// Optional KEYTRACK knob (0-1 → filter_N_keytrack -1…1).
     var keytrack: Binding<Float>? = nil
+    /// Selected Serum slope / type (nil: the preset uses a style outside this list).
+    var slope: FilterSlope? = nil
+    var onSlope: (FilterSlope) -> Void = { _ in }
+    var inputs: [FilterInputButton] = []
 
     var body: some View {
         sectionChrome {
@@ -1551,26 +1631,119 @@ struct FilterSection: View {
                 .background(VitalColors.bodyHeading)
 
                 VStack(spacing: 5) {
+                    slopeSelector
                     FilterCurveView(cutoff: cutoff, resonance: resonance, color: accentColor)
                         .frame(maxWidth: .infinity).frame(height: 60)
                         .opacity(isOn ? 1 : 0.45)
-                    HStack(spacing: 0) {
-                        VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff")
-                        Spacer(minLength: 6)
-                        VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance")
-                        Spacer(minLength: 6)
-                        VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive")
-                        Spacer(minLength: 6)
-                        VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend")
+                    HStack(alignment: .top, spacing: 0) {
+                        knobColumn(cutoffLabel(cutoff)) {
+                            VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff")
+                        }
+                        Spacer(minLength: 2)
+                        knobColumn(percentLabel(resonance)) {
+                            VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance")
+                        }
+                        Spacer(minLength: 2)
+                        knobColumn(percentLabel(drive)) {
+                            VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive")
+                        }
+                        Spacer(minLength: 2)
+                        knobColumn(percentLabel(blend)) {
+                            VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend")
+                        }
                         if let keytrack {
-                            Spacer(minLength: 6)
-                            VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack")
+                            Spacer(minLength: 2)
+                            knobColumn(keytrackLabel(keytrack.wrappedValue)) {
+                                VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack")
+                            }
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 2)
+                    if !inputs.isEmpty {
+                        inputRow
+                    }
                 }
                 .padding(8)
+            }
+        }
+    }
+
+    /// Knob with its numeric readout underneath.
+    private func knobColumn<Knob: View>(_ readout: String, @ViewBuilder knob: () -> Knob) -> some View {
+        VStack(spacing: 2) {
+            knob()
+            Text(readout)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundColor(VitalColors.bodyText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+        }
+        .frame(minWidth: 34, maxWidth: 44)
+    }
+
+    /// < Low 6 | Low 12 | Low 18 | Low 24 | Notch | Band >
+    private var slopeSelector: some View {
+        ScrollViewReader { proxy in
+            HStack(spacing: 2) {
+                slopeArrow("chevron.left", step: -1)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(FilterSlope.allCases) { item in
+                            Button { onSlope(item) } label: {
+                                Text(item.title)
+                                    .font(.system(size: 8, weight: .bold))
+                                    .fixedSize()
+                                    .foregroundColor(slope == item ? VitalColors.rotaryBody : VitalColors.labelText)
+                                    .padding(.horizontal, 5).padding(.vertical, 4)
+                                    .background(slope == item ? accentColor : VitalColors.bodyHeading)
+                                    .cornerRadius(2)
+                            }
+                            .buttonStyle(.plain)
+                            .id(item.id)
+                        }
+                    }
+                }
+                slopeArrow("chevron.right", step: 1)
+            }
+            .onChange(of: slope) { selected in
+                if let selected { proxy.scrollTo(selected.id) }
+            }
+        }
+        .background(VitalColors.widgetBg)
+        .cornerRadius(3)
+    }
+
+    private func slopeArrow(_ icon: String, step: Int) -> some View {
+        Button {
+            let all = FilterSlope.allCases
+            let current = slope?.rawValue ?? (step > 0 ? -1 : all.count)
+            let next = (current + step + all.count) % all.count
+            onSlope(all[next])
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 8, weight: .bold))
+                .foregroundColor(VitalColors.labelText)
+                .frame(width: 18, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var inputRow: some View {
+        HStack(spacing: 3) {
+            ForEach(inputs) { input in
+                Button(action: input.toggle) {
+                    Text(input.label)
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(input.isOn ? VitalColors.rotaryBody : VitalColors.labelText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .background(input.isOn ? accentColor : VitalColors.bodyHeading)
+                        .cornerRadius(2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
