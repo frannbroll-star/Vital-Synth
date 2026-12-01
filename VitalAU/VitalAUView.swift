@@ -269,6 +269,8 @@ final class VitalAUViewModel: ObservableObject {
     @Published var masterVolume: Float = 0.8601
     @Published var currentPatch = "Init"
     @Published var modConnections: [ModConnection] = []
+    /// Tap-to-Assign: source waiting for the user to touch a knob.
+    @Published var armedModSource: String? = nil
 
     init(au: VitalAUAudioUnit) {
         self.au = au
@@ -1012,20 +1014,33 @@ final class VitalAUViewModel: ObservableObject {
         lfoAmounts[index] = v
         if index == 0 { lfo1Amount = v; set(43, v) }
         let ti = min(lfoTargets[index], Self.lfoTargets.count - 1)
-        ensureConnected(source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti])
-        au.setModulationAmount(v, source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti])
+        writeLfoRouting(source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti], amount: v)
         refreshModulations()
     }
     func setLfoTarget(_ index: Int, _ t: Int) {
         guard (0..<8).contains(index) else { return }
+        let source = "lfo_\(index + 1)"
         let oldTi = min(lfoTargets[index], Self.lfoTargets.count - 1)
-        au.setModulationAmount(0, source: "lfo_\(index + 1)", destination: Self.lfoTargets[oldTi])
+        let newTi = min(t, Self.lfoTargets.count - 1)
+        // Free the old slot only if this LFO panel was actually driving it.
+        if oldTi != newTi && lfoAmounts[index] != 0 {
+            pinnedModulations.remove(modKey(source, Self.lfoTargets[oldTi]))
+            au.disconnectModulation(source, from: Self.lfoTargets[oldTi])
+            modConnections.removeAll { $0.source == source && $0.destination == Self.lfoTargets[oldTi] }
+        }
         lfoTargets[index] = t
         if index == 0 { lfo1Target = t; set(44, Float(t)) }
-        let newTi = min(t, Self.lfoTargets.count - 1)
-        ensureConnected(source: "lfo_\(index + 1)", destination: Self.lfoTargets[newTi])
-        au.setModulationAmount(lfoAmounts[index], source: "lfo_\(index + 1)", destination: Self.lfoTargets[newTi])
+        writeLfoRouting(source: source, destination: Self.lfoTargets[newTi], amount: lfoAmounts[index])
         refreshModulations()
+    }
+    /// Connects only for a non-zero amount, so idle LFOs use no modulation slot.
+    private func writeLfoRouting(source: String, destination: String, amount: Float) {
+        if amount != 0 {
+            ensureConnected(source: source, destination: destination)
+        } else if !isModulationConnected(source: source, destination: destination) {
+            return
+        }
+        au.setModulationAmount(amount, source: source, destination: destination)
     }
     func setLfo1Rate(_ v: Float) { setLfoRate(0, v) }
     func setLfo1Amount(_ v: Float) { setLfoAmount(0, v) }
@@ -1186,21 +1201,35 @@ final class VitalAUViewModel: ObservableObject {
         source + ">" + destination
     }
 
-    private func ensureConnected(source: String, destination: String) {
-        let exists = au.listModulations().contains {
+    private func isModulationConnected(source: String, destination: String) -> Bool {
+        au.listModulations().contains {
             ($0["source"] as? String) == source && ($0["destination"] as? String) == destination
         }
-        if !exists {
+    }
+
+    private func ensureConnected(source: String, destination: String) {
+        if !isModulationConnected(source: source, destination: destination) {
             _ = au.connectModulation(source, to: destination, amount: 0)
+        }
+    }
+
+    /// Adds or updates the on-screen row without waiting for the engine.
+    private func upsertRow(source: String, destination: String, amount: Float) {
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].amount = amount
+        } else {
+            modConnections.append(ModConnection(source: source, destination: destination, amount: amount))
         }
     }
 
     /// `amount` is the on-screen value; the engine receives the Serum curve in FM mode.
     func addModulation(source: String, destination: String, amount: Float) {
+        let ui = min(1, max(-1, amount))
         pinnedModulations.insert(modKey(source, destination))
-        ensureConnected(source: source, destination: destination)
-        au.setModulationAmount(engineModAmount(amount, destination: destination),
-                               source: source, destination: destination)
+        upsertRow(source: source, destination: destination, amount: ui)
+        let engineValue = engineModAmount(ui, destination: destination)
+        _ = au.connectModulation(source, to: destination, amount: engineValue)
+        au.setModulationAmount(engineValue, source: source, destination: destination)
         refreshModulations()
     }
     func updateModulation(source: String, destination: String, amount: Float) {
@@ -1229,6 +1258,18 @@ final class VitalAUViewModel: ObservableObject {
             return
         }
         addModulation(source: source, destination: destination, amount: 0.5)
+    }
+
+    // MARK: Tap-to-Assign
+
+    func armModSource(_ source: String) { armedModSource = source }
+
+    func cancelModAssign() { armedModSource = nil }
+
+    func assignArmedModulation(to destination: String) {
+        guard let source = armedModSource else { return }
+        armedModSource = nil
+        assignModulation(source: source, destination: destination)
     }
 
     func setRingModulation(source: String, destination: String, amount: Float) {
@@ -1267,10 +1308,8 @@ final class VitalAUViewModel: ObservableObject {
         au.disconnectModulation(source, from: destination)
         pinnedModulations.remove(modKey(source, destination))
         modConnections.removeAll { $0.source == source && $0.destination == destination }
-        // The AU pre-connects every LFO to every LFO-panel target at 0 (host automation
-        // of LFO 1 relies on it), so restore that silent slot.
-        for n in 0..<8 where source == "lfo_\(n + 1)" && Self.lfoTargets.contains(destination) {
-            _ = au.connectModulation(source, to: destination, amount: 0)
+        // Keep the LFO panel in step when its routing is removed.
+        for n in 0..<8 where source == "lfo_\(n + 1)" {
             let ti = min(lfoTargets[n], Self.lfoTargets.count - 1)
             if Self.lfoTargets[ti] == destination {
                 lfoAmounts[n] = 0
@@ -1304,21 +1343,17 @@ final class VitalAUViewModel: ObservableObject {
                 index: (dict["index"] as? NSNumber)?.intValue ?? 0
             )
         }
-        // Only active rows: hide the silent pre-connected LFO slots.
-        modConnections = all.filter {
+        // Only active rows, plus rows the user created or touched.
+        var rows = all.filter {
             $0.amount != 0 || $0.bypass || pinnedModulations.contains(modKey($0.source, $0.destination))
         }
-    }
-
-    /// INIT: remove user routings, keeping the AU's own default wiring.
-    private func clearUserModulations() {
-        pinnedModulations = []
-        for c in modConnections {
-            removeModulation(source: c.source, destination: c.destination)
+        // A row the user added is never dropped just because the engine omits it.
+        for old in modConnections
+        where pinnedModulations.contains(modKey(old.source, old.destination))
+            && !rows.contains(where: { $0.source == old.source && $0.destination == old.destination }) {
+            rows.append(old)
         }
-        _ = au.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0)
-        au.setModulationAmount(0.5, source: "mod_wheel", destination: "filter_1_cutoff")
-        au.setModulationBypass(false, source: "mod_wheel", destination: "filter_1_cutoff")
+        modConnections = rows
     }
 
     // MARK: MIDI / loading
@@ -1332,6 +1367,9 @@ final class VitalAUViewModel: ObservableObject {
         osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
         sampleDisplayFrames = []
         pinnedModulations = []
+        armedModSource = nil
+        modConnections = []
+        refreshModulations()
         au.loadVitalPreset(from: url) { [weak self] name in
             guard let self else { return }
             self.loadFromAU()
@@ -1345,7 +1383,13 @@ final class VitalAUViewModel: ObservableObject {
     }
 
     func resetToInit() {
-        clearUserModulations()
+        armedModSource = nil
+        pinnedModulations = []
+        modConnections = []
+        // au.resetToInit() clears the routings; match the panel state to it.
+        lfoAmounts = [0.3, 0, 0, 0, 0, 0, 0, 0]
+        lfoTargets = Array(repeating: 0, count: 8)
+        lfo1Amount = 0.3; lfo1Target = 0
         au.resetToInit()
         au.setFilterOn(1, true); au.setFilterOn(2, true)
         filter1On = true; filter2On = true
@@ -1530,6 +1574,12 @@ struct VitalAUView: View {
             viewModel.syncFromEngine()
             viewModel.refreshSampleDisplay()
             viewModel.loadEffectChainOrder()
+        }
+        .overlay(alignment: .top) {
+            if let armed = viewModel.armedModSource {
+                AUModAssignBanner(source: armed) { viewModel.cancelModAssign() }
+                    .padding(.top, 46)
+            }
         }
         .sheet(isPresented: $showPresetSheet) {
             PresetSheet(manager: presetManager, viewModel: viewModel)
@@ -1721,6 +1771,10 @@ struct VitalAUView: View {
                         get: { (0..<viewModel.macro.count).contains(i) ? viewModel.macro[i] : 0 },
                         set: { viewModel.setMacro(i, $0) }
                     ), size: 34, color: VitalColors.modTeal)
+                    .overlay(alignment: .topTrailing) {
+                        AUModLinkButton(source: "macro_control_\(i + 1)", compact: true)
+                            .offset(x: 11, y: -4)
+                    }
                     Text("MACRO \(i + 1)")
                         .font(.system(size: 7, weight: .bold))
                         .foregroundColor(VitalColors.bodyText)
@@ -1730,6 +1784,7 @@ struct VitalAUView: View {
                         .cornerRadius(2)
                         .contentShape(Rectangle())
                         .modSourceDrag("macro_control_\(i + 1)")
+                        .modTapArm("macro_control_\(i + 1)")
                 }
             }
 
