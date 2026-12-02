@@ -1,153 +1,562 @@
 package com.vitalsynth
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
+import android.content.Context
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
-import android.widget.Toast
+import android.provider.OpenableColumns
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.*
-import androidx.compose.foundation.layout.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
-val BgDark = Color(0xFF14161D)
-val CardBg = Color(0xFF1E212B)
-val HeaderBg = Color(0xFF282C3A)
-val Purple = Color(0xFFA855F7)
-val Cyan = Color(0xFF38BDF8)
-val Orange = Color(0xFFF97316)
-val Green = Color(0xFF22C55E)
+/* ═════════════════════════════════════════════════════════════════════
+ *  Motor de sonido visto desde la UI (contrato de valores: ver VoiceCards.kt).
+ * ═════════════════════════════════════════════════════════════════════ */
+interface SynthEngine {
+    fun setParam(name: String, value: Float) {}
+    fun getParam(name: String): Float = 0f
+    fun noteOn(note: Int, velocity: Float) {}
+    fun noteOff(note: Int) {}
+    fun allNotesOff() {}
+    /** 0..1, centro 0.5 */
+    fun pitchBend(value: Float) {}
+    /** 0..1 */
+    fun modWheel(value: Float) {}
+    fun resetToInit() {}
+    /** Códigos iOS: 1 TRI · 2 SQ · 3 SIN · 4 SAW */
+    fun setLfoShape(index: Int, shape: Int) {}
+    fun setLfoTarget(index: Int, target: Int) {}
+    /** amount == 0 desconecta la modulación. */
+    fun setModulation(source: String, destination: String, amount: Float) {}
+    /** Asignación rápida desde el botón LINK (amount inicial 0.5). */
+    fun connectModulation(source: String, destination: String) = setModulation(source, destination, 0.5f)
+    fun loadWavetable(oscillator: Int, uri: Uri) {}
+    /** Miniatura procedural de un ciclo (shape: 0 SAW · 1 SIN · 2 TRI · 3 SQ). */
+    fun getWavetableThumbnail(oscIndex: Int, shape: Int = 0): FloatArray = proceduralWavetable(shape)
+    /** true si la grabación .wav arrancó. */
+    fun startRecording(): Boolean = false
+    fun stopRecording() {}
+}
+
+fun proceduralWavetable(shape: Int, points: Int = 256): FloatArray = FloatArray(points) { i ->
+    val phase = i / points.toFloat()
+    when (shape) {
+        0 -> phase * 2f - 1f
+        1 -> sin(phase * 2f * PI.toFloat())
+        2 -> if (phase < 0.5f) phase * 4f - 1f else 3f - phase * 4f
+        else -> if (phase < 0.5f) 1f else -1f
+    }
+}
+
+object NoopSynthEngine : SynthEngine
+
+object SynthHost {
+    @Volatile
+    var engine: SynthEngine = NoopSynthEngine
+}
+
+// ───────────────────────── Adaptador → VitalEngineWrapper ─────────────────────────
+
+class WrapperSynthEngine(
+    context: Context,
+    private val wrapper: VitalEngineWrapper,
+) : SynthEngine {
+
+    private val appContext = context.applicationContext
+    private var recordingUri: Uri? = null
+
+    override fun setParam(name: String, value: Float) {
+        wrapper.setParameter(name, value)
+        if (name == "osc_1_waveform" || name == "osc_2_waveform" || name == "osc_3_waveform") {
+            val oscIndex = name.removePrefix("osc_").substringBefore('_').toInt()
+            val wtName = when (value.roundToInt()) {
+                0 -> "Init Saw"
+                1 -> "Pure Sine"
+                2 -> "Basic Shapes"
+                3 -> "PWM Square"
+                else -> null
+            }
+            if (wtName != null) wrapper.loadWavetable(oscIndex - 1, wtName)
+        }
+    }
+    override fun getParam(name: String): Float = wrapper.getParameter(name)
+
+    override fun noteOn(note: Int, velocity: Float) = wrapper.noteOn(note, velocity)
+    override fun noteOff(note: Int) = wrapper.noteOff(note)
+    override fun allNotesOff() = wrapper.allNotesOff()
+    override fun pitchBend(value: Float) = wrapper.setPitchWheel(value)
+    override fun modWheel(value: Float) = wrapper.setModWheel(value)
+
+    override fun setModulation(source: String, destination: String, amount: Float) {
+        if (amount == 0f) {
+            wrapper.disconnectModulation(source, destination)
+        } else {
+            wrapper.connectModulation(source, destination, amount)
+            wrapper.setModulationAmount(source, destination, amount)
+        }
+    }
+
+    override fun resetToInit() {
+        wrapper.loadFactoryPreset(0)
+    }
+
+    override fun getWavetableThumbnail(oscIndex: Int, shape: Int): FloatArray = proceduralWavetable(shape)
+
+    /** Copia el archivo elegido a filesDir/Wavetables y lo carga por nombre. */
+    override fun loadWavetable(oscillator: Int, uri: Uri) {
+        Thread {
+            try {
+                val raw = displayName(uri) ?: "imported_${System.currentTimeMillis()}.vitaltable"
+                val name = raw.substringAfterLast('/').substringAfterLast('\\')
+                val dir = File(appContext.filesDir, "Wavetables").apply { mkdirs() }
+                val out = File(dir, name)
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    out.outputStream().use { output -> input.copyTo(output) }
+                }
+                wrapper.loadWavetable(oscillator, name)
+            } catch (e: Throwable) {
+                e.printStackTrace()
+            }
+        }.start()
+    }
+
+    private fun displayName(uri: Uri): String? =
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+    // ── Grabación .WAV → Descargas ──
+
+    @SuppressLint("InlinedApi", "NewApi")
+    override fun startRecording(): Boolean {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "VitalSynth_$stamp.wav"
+        var uri: Uri? = null
+        var pfd: ParcelFileDescriptor? = null
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                uri = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) pfd = appContext.contentResolver.openFileDescriptor(uri, "w")
+            } else {
+                val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: appContext.filesDir
+                pfd = ParcelFileDescriptor.open(
+                    File(dir, fileName),
+                    ParcelFileDescriptor.MODE_READ_WRITE or
+                        ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE,
+                )
+            }
+            if (pfd != null && wrapper.startRecording(pfd)) {
+                recordingUri = uri
+                return true
+            }
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
+        try { pfd?.close() } catch (_: Throwable) {}
+        if (uri != null) try { appContext.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+        return false
+    }
+
+    @SuppressLint("InlinedApi", "NewApi")
+    override fun stopRecording() {
+        wrapper.stopRecording()
+        val uri = recordingUri ?: return
+        recordingUri = null
+        try {
+            appContext.contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                null, null,
+            )
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
+    }
+}
+
+// ───────────────────────── Activity ─────────────────────────
 
 class MainActivity : ComponentActivity() {
-    private val engine = VitalEngineWrapper()
+
+    private val wrapper = VitalEngineWrapper()
+    private lateinit var engine: WrapperSynthEngine
+    private lateinit var synth: SynthState
+    private var pendingOsc = -1
+
+    private val pickWavetable =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null && pendingOsc >= 0) synth.engine.loadWavetable(pendingOsc, uri)
+            pendingOsc = -1
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        engine.start(this)
-        setContent { VitalSynthScreen(engine) }
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        hideSystemBars()
+
+        engine = WrapperSynthEngine(this, wrapper)
+        SynthHost.engine = engine
+        synth = SynthState(engine)
+        synth.requestWavetable = { osc ->
+            pendingOsc = osc
+            pickWavetable.launch(arrayOf("*/*"))
+        }
+
+        wrapper.start(this)   // ya crea su propio hilo de 8 MB; no se crea otro aquí
+
+        setContent { VitalApp(synth, wrapper) }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    override fun onPause() {
+        synth.engine.allNotesOff()
+        if (synth.recording) synth.toggleRecording()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        engine.stop()
+        wrapper.stop()
         super.onDestroy()
     }
+
+    private fun hideSystemBars() {
+        val c = WindowCompat.getInsetsController(window, window.decorView)
+        c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        c.hide(WindowInsetsCompat.Type.systemBars())
+    }
 }
 
-@Composable
-fun VitalSynthScreen(engine: VitalEngineWrapper) {
-    val context = LocalContext.current
-    var activeTab by remember { mutableStateOf("VOICE") }
-    var showKeys by remember { mutableStateOf(true) }
-    var isRecording by remember { mutableStateOf(false) }
-    var baseOctave by remember { mutableIntStateOf(2) }
-    var dragModSource by remember { mutableStateOf<String?>(null) }
+// ───────────────────────── Pantalla principal (VitalAUView) ─────────────────────────
 
-    Column(modifier = Modifier.fillMaxSize().background(BgDark).padding(4.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().height(36.dp).background(HeaderBg, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+private val tabTitles = listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED")
+
+@Composable
+fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
+    CompositionLocalProvider(LocalSynth provides synth) {
+        var tab by remember { mutableIntStateOf(0) }
+        var kbHeight by remember { mutableFloatStateOf(56f) }
+        val kbH = kbHeight.coerceIn(40f, 110f)
+
+        LaunchedEffect(synth.keysOn) {
+            if (!synth.keysOn) synth.engine.allNotesOff()
+        }
+
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(VC.background)
+                .windowInsetsPadding(WindowInsets.displayCutout)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("SERVITAL", color = Cyan, fontWeight = FontWeight.Black, fontSize = 13.sp)
-                Spacer(Modifier.width(10.dp))
-                listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED").forEach { tab ->
-                    val sel = activeTab == tab
-                    Box(
-                        modifier = Modifier.padding(horizontal = 3.dp)
-                            .background(if (sel) Purple else Color.Transparent, RoundedCornerShape(4.dp))
-                            .clickable { activeTab = tab }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) { Text(tab, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            Column(Modifier.fillMaxSize()) {
+                HeaderBar(tab) { tab = it }
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    MainBody(tab, maxWidth, wrapper)
+                }
+                if (synth.keysOn) {
+                    KeyboardHandle { dy -> kbHeight = (kbHeight - dy).coerceIn(40f, 110f) }
+                    VitalKeyboard(
+                        Modifier.fillMaxWidth().height(kbH.dp),
+                        onNoteOn = { n, v -> synth.engine.noteOn(n, v) },
+                        onNoteOff = { n -> synth.engine.noteOff(n) },
+                        onAllNotesOff = { synth.engine.allNotesOff() },
+                    )
                 }
             }
-            if (dragModSource != null) {
-                Text("MOD: ${dragModSource!!.uppercase()} (tocá perilla)", color = Green, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+
+            val armed = synth.armedSource
+            if (armed != null) {
+                Row(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 50.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(VC.modRing)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Txt("ASSIGN ${armed.uppercase().replace('_', ' ')}  ·  TAP A KNOB", 9f, Color.Black, FontWeight.Black)
+                    Txt(
+                        "CANCEL", 9f, Color.Black, FontWeight.Black,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color.Black.copy(alpha = 0.15f))
+                            .tap { synth.cancelArm() }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier.background(if (showKeys) Cyan.copy(alpha = 0.25f) else CardBg, RoundedCornerShape(4.dp))
-                        .border(1.dp, Cyan, RoundedCornerShape(4.dp)).clickable { showKeys = !showKeys }.padding(horizontal = 8.dp, vertical = 3.dp)
-                ) { Text(if (showKeys) "KEYS ON" else "KEYS OFF", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
-                Spacer(Modifier.width(6.dp))
-                Box(
-                    modifier = Modifier.background(if (isRecording) Color(0xFFEF4444) else Color(0xFF7F1D1D), RoundedCornerShape(4.dp))
-                        .clickable {
-                            if (!isRecording) {
-                                val cv = ContentValues().apply {
-                                    put(MediaStore.Downloads.DISPLAY_NAME, "SerVital_${System.currentTimeMillis()}.wav")
-                                    put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                                }
-                                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
-                                val pfd = uri?.let { context.contentResolver.openFileDescriptor(it, "w") }
-                                if (pfd != null && engine.startRecording(pfd)) {
-                                    isRecording = true
-                                    Toast.makeText(context, "Grabando WAV...", Toast.LENGTH_SHORT).show()
-                                }
-                            } else {
-                                engine.stopRecording()
-                                isRecording = false
-                                Toast.makeText(context, "WAV guardado en Descargas", Toast.LENGTH_SHORT).show()
-                            }
-                        }.padding(horizontal = 8.dp, vertical = 3.dp)
-                ) { Text(if (isRecording) "STOP .WAV" else "REC .WAV", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (activeTab) {
-                "VOICE" -> VoiceTabAU(engine, dragModSource) { dragModSource = it }
-                "EFFECTS" -> EffectsTabAU(engine)
-                "MATRIX" -> MatrixTabAU(engine)
-                "ADVANCED" -> AdvancedTabAU(engine)
-            }
-        }
-        if (showKeys) {
-            Spacer(Modifier.height(4.dp))
-            PianoBarAU(baseOctave, { baseOctave = it.coerceIn(0, 6) }, { engine.noteOn(it, 0.9f) }, { engine.noteOff(it) })
         }
     }
 }
 
+// ───────────────────────── Header (44dp) ─────────────────────────
+
 @Composable
-fun PianoBarAU(baseOctave: Int, onOctaveChange: (Int) -> Unit, onNoteOn: (Int) -> Unit, onNoteOff: (Int) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth().height(54.dp).background(Color(0xFF0F1117), RoundedCornerShape(6.dp)).padding(3.dp)) {
-        Column(modifier = Modifier.width(42.dp).fillMaxHeight(), verticalArrangement = Arrangement.SpaceEvenly, horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("+OCT", color = Cyan, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { onOctaveChange(baseOctave + 1) })
-            Text("C$baseOctave", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            Text("-OCT", color = Cyan, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable { onOctaveChange(baseOctave - 1) })
-        }
-        val baseMidi = (baseOctave + 1) * 12
-        (0..24).forEach { off ->
-            val midi = baseMidi + off
-            val isBlack = (off % 12) in setOf(1, 3, 6, 8, 10)
-            var pressed by remember { mutableStateOf(false) }
-            Box(
-                modifier = Modifier.weight(if (isBlack) 0.75f else 1f).fillMaxHeight(if (isBlack) 0.65f else 1f).padding(horizontal = 1.dp)
-                    .background(when { pressed -> Cyan; isBlack -> Color(0xFF1E222B); else -> Color(0xFFE2E8F0) }, RoundedCornerShape(bottomStart = 3.dp, bottomEnd = 3.dp))
-                    .pointerInput(midi) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val down = awaitPointerEvent().changes.any { it.pressed }
-                                if (down && !pressed) { pressed = true; onNoteOn(midi) }
-                                else if (!down && pressed) { pressed = false; onNoteOff(midi) }
-                            }
-                        }
+private fun HeaderButton(
+    text: String,
+    selected: Boolean = false,
+    selectedColor: Color = VC.accent,
+    onClick: () -> Unit,
+) {
+    Txt(
+        text, 9f,
+        if (selected) Color.Black else VC.labelText,
+        letterSpacing = 0.8f,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (selected) selectedColor else VC.body)
+            .tap(onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+    )
+}
+
+@Composable
+private fun HeaderBar(selectedTab: Int, onTab: (Int) -> Unit) {
+    val s = LocalSynth.current
+    Column {
+        Row(
+            Modifier.fillMaxWidth().height(44.dp).background(VC.headerBg),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // Logo
+            Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(3.dp, 18.dp).background(VC.accent))
+                Column {
+                    Txt("VITAL", 16f, Color.White, FontWeight.Black)
+                    Txt("Android · Derbin Hamler", 7f, VC.labelText, FontWeight.Medium)
+                }
+            }
+
+            // Tabs
+            Row(
+                Modifier.weight(1f).padding(start = 12.dp).horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                tabTitles.forEachIndexed { i, title ->
+                    val sel = selectedTab == i
+                    Box(Modifier.tap { onTab(i) }.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                        Txt(
+                            title, 10f,
+                            if (sel) VC.accent else VC.labelText,
+                            if (sel) FontWeight.Bold else FontWeight.Medium,
+                            letterSpacing = 0.8f,
+                        )
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .background(if (sel) VC.accent else Color.Transparent)
+                        )
                     }
-            )
+                }
+            }
+
+            // Patch + INIT
+            Txt(s.patchName, 12f, Color.White, FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 8.dp))
+            HeaderButton("INIT") { s.resetToInit() }
+            Box(Modifier.width(4.dp))
+
+            // KEYS ON/OFF
+            HeaderButton(if (s.keysOn) "KEYS ON" else "KEYS OFF", selected = s.keysOn) { s.keysOn = !s.keysOn }
+            Box(Modifier.width(4.dp))
+
+            // REC .WAV
+            val rec = s.recording
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (rec) VC.rec else VC.body)
+                    .tap { s.toggleRecording() }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(if (rec) Color.White else VC.rec))
+                Txt("REC .WAV", 9f, if (rec) Color.White else VC.labelText, letterSpacing = 0.8f)
+            }
+
+            // VOL
+            Row(
+                Modifier.padding(start = 6.dp, end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Txt("VOL", 8f, VC.labelText, FontWeight.Normal)
+                VitalKnob(
+                    "", s.f("volume", 0.8601f), { s.setF("volume", it) },
+                    size = 28.dp, color = VC.modTeal, modDestination = "volume",
+                )
+            }
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(VC.panelEdge))
+    }
+}
+
+// ───────────────────────── 3 columnas ─────────────────────────
+
+@Composable
+private fun MainBody(tab: Int, maxWidth: Dp, wrapper: VitalEngineWrapper) {
+    val modWidth = (maxWidth * 0.437f).coerceIn(330.dp, 490.dp)
+    Row(Modifier.fillMaxSize()) {
+        // Izquierda: Macros + Pitch/Mod
+        MacrosColumn()
+        Box(Modifier.width(1.dp).fillMaxHeight().background(VC.panelEdge))
+
+        // Centro: OSC 1-3 + SMP + Filter 1-2
+        Box(Modifier.weight(1f).fillMaxHeight()) {
+            when (tab) {
+                0 -> VoiceTab()
+                1 -> EffectsTabAU(wrapper)
+                2 -> MatrixTabAU(wrapper)
+                else -> AdvancedTabAU(wrapper)
+            }
+        }
+
+        // Derecha: ENV 1-6 + LFO 1-8 + RND 1-4
+        Box(
+            Modifier
+                .width(modWidth)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 5.dp, vertical = 5.dp)
+        ) { ModulationSidePanel() }
+    }
+}
+
+@Composable
+private fun VoiceTab() {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val stacked = maxWidth < 560.dp
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            OscillatorSection(1)
+            OscillatorSection(2)
+            OscillatorSection(3)
+            SampleSection()
+            if (stacked) {
+                FilterSection(1)
+                FilterSection(2)
+            } else {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    FilterSection(1, Modifier.weight(1f))
+                    FilterSection(2, Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────── Asa del teclado ─────────────────────────
+
+@Composable
+private fun KeyboardHandle(onDragDp: (Float) -> Unit) {
+    val density = LocalDensity.current.density
+    val latest by rememberUpdatedState(onDragDp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(10.dp)
+            .background(VC.headerBg)
+            .pointerInput(Unit) {
+                detectVerticalDragGestures { change, dy ->
+                    change.consume()
+                    latest(dy / density)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(28.dp, 3.dp)
+                .clip(CircleShape)
+                .background(VC.accentDim.copy(alpha = 0.28f))
+        )
     }
 }

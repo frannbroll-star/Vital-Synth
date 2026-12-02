@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
+val BgDark = VC.background; val CardBg = VC.body; val Purple = VC.accent; val Cyan = VC.modTeal; val Orange = VC.gold; val Green = VC.modRing
+
 @Composable
 fun FilterMonoCardAU(modifier: Modifier, engine: VitalEngineWrapper, dragModSource: String?, onSelectMod: (String?) -> Unit) {
     var f1On by remember { mutableStateOf(false) }; var mono by remember { mutableStateOf(false) }; var legato by remember { mutableStateOf(false) }
