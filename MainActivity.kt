@@ -153,23 +153,7 @@ fun PianoBarAU(baseOctave: Int, onOctaveChange: (Int) -> Unit, onNoteOn: (Int) -
     }
 }
 
-import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlin.math.*
+
 
 @Composable
 fun VoiceTabAU(engine: VitalEngineWrapper, dragModSource: String?, onSelectMod: (String?) -> Unit) {
