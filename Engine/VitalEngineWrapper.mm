@@ -95,7 +95,7 @@ static bool vitalLoadSampleIntoEngine(vital::SoundEngine *engine,
                                       int sourceSampleRate, int playbackSampleRate) {
     vital::Sample *sample = engine->getSample();
     if (!sample) return false;
-    sample->loadSample(samples, count, sourceSampleRate);
+    sample->loadSample(samples, count, sourceSampleRate, playbackSampleRate);
     return true;
 }
 
@@ -133,9 +133,10 @@ static bool vitalLoadSampleIntoEngine(vital::SoundEngine *engine,
     // Enable filter 1 (defaults to off)
     [self _setRaw:"filter_1_on"     value:1.0f];
 
-    // Enable filter 2 and set default routing: all oscillators → filter 1
+    // Keep filter 2 OFF at init (Swift owns its state) and set default routing:
+    // all oscillators → filter 1
     // Vital parameter names are filter_N_oscM_input (no underscore before osc index).
-    [self _setRaw:"filter_2_on"         value:1.0f];
+    [self _setRaw:"filter_2_on"         value:0.0f];
     [self _setRaw:"filter_1_osc1_input" value:1.0f];
     [self _setRaw:"filter_1_osc2_input" value:1.0f];
     [self _setRaw:"filter_1_osc3_input" value:1.0f];
