@@ -1,4658 +1,2271 @@
-//
-//  VitalAUComponents.swift
+//  VitalAUView.swift
 //  VitalAU
 //
-//  AUv3 GUI widgets matching Vital desktop FullInterface layout.
+//  ViewModel and SwiftUI editor view for the Vital AUv3 extension.
+//  Mirrors standalone ContentView: VOICE | EFFECTS | MATRIX | ADVANCED.
 //
 
 import SwiftUI
-import UniformTypeIdentifiers
-#if canImport(UIKit)
-import UIKit
-#endif
+import AudioToolbox
 
-// MARK: - Color Theme
+// MARK: - ViewModel
 
-enum VitalColors {
-    // Matched to Vital default.vialskin / desktop FullInterface
-    static let background   = Color(red: 32/255,  green: 35/255,  blue: 38/255)
-    static let body         = Color(red: 52/255,  green: 55/255,  blue: 58/255)
-    static let bodyHeading  = Color(red: 44/255,  green: 47/255,  blue: 50/255)
-    static let widgetBg     = Color(red: 22/255,  green: 24/255,  blue: 27/255)
-    static let headerBg     = Color(red: 26/255,  green: 28/255,  blue: 31/255)
-    static let panelEdge    = Color.white.opacity(0.06)
-    static let panelInset   = Color.black.opacity(0.28)
-    static let accent       = Color(red: 170/255, green: 136/255, blue: 255/255) // osc purple
-    static let accentDim    = Color(red: 110/255, green: 114/255, blue: 118/255)
-    static let modTeal      = Color(red: 29/255,  green: 233/255, blue: 182/255) // env/lfo/macros
-    static let warmOrange   = Color(red: 255/255, green: 176/255, blue: 64/255)  // filters
-    static let bodyText     = Color(red: 220/255, green: 223/255, blue: 223/255)
-    static let labelText    = Color(red: 120/255, green: 124/255, blue: 128/255)
-    static let rotaryBody   = Color(red: 34/255,  green: 37/255,  blue: 40/255)
-    static let rotaryBorder = Color(red: 68/255,  green: 71/255,  blue: 74/255)
-    static let powerOn      = Color(red: 170/255, green: 136/255, blue: 255/255)
-    static let powerOff     = Color(red: 72/255,  green: 74/255,  blue: 77/255)
-    static let modRing      = Color(red: 80/255,  green: 230/255, blue: 110/255) // knob mod ring
+@MainActor
+final class VitalAUViewModel: ObservableObject {
+    private let au: VitalAUAudioUnit
 
-    // Effect accents (Vital skin)
-    static let fxChorus     = Color(red: 170/255, green: 136/255, blue: 255/255)
-    static let fxCompressor = Color(red: 29/255,  green: 200/255, blue: 190/255)
-    static let fxDelay      = Color(red: 255/255, green: 120/255, blue: 180/255)
-    static let fxDistortion = Color(red: 255/255, green: 80/255,  blue: 80/255)
-    static let fxEQ         = Color(red: 240/255, green: 230/255, blue: 200/255)
-    static let fxFilter     = Color(red: 255/255, green: 160/255, blue: 60/255)
-    static let fxFlanger    = Color(red: 255/255, green: 220/255, blue: 80/255)
-    static let fxPhaser     = Color(red: 80/255,  green: 220/255, blue: 255/255)
-    static let fxReverb     = Color(red: 140/255, green: 120/255, blue: 255/255)
-}
+    static let lfoTargets = [
+        "filter_1_cutoff", "filter_2_cutoff",
+        "osc_1_level", "osc_2_level", "osc_3_level",
+        "osc_1_wave_frame", "osc_2_wave_frame", "osc_3_wave_frame",
+        "volume", "reverb_dry_wet", "delay_dry_wet"
+    ]
+    static let lfoTargetNames = [
+        "F1 CUT", "F2 CUT",
+        "O1 VOL", "O2 VOL", "O3 VOL",
+        "O1 FRAME", "O2 FRAME", "O3 FRAME",
+        "MASTER", "REVERB", "DELAY"
+    ]
+    static let filterModelNames = ["Analog", "Dirty", "Ladder", "Digital", "Diode", "Formant", "Comb", "Phaser"]
 
-// MARK: - Knob
+    // MARK: Oscillators
+    @Published var osc1On = true
+    @Published var osc1Level: Float = 1.0
+    @Published var osc1Pan: Float = 0.5
+    @Published var osc1Transpose: Float = 0
+    @Published var osc1WaveForm = 0
+    @Published var osc1WaveFrame: Float = 0
+    @Published var osc1UnisonVoices = 1
+    @Published var osc1UnisonDetune: Float = 0.4472
+    @Published var osc1DetunePower: Float = 0.65
+    @Published var osc1Phase: Float = 0.5
+    @Published var osc1RandomPhase: Float = 1.0
+    @Published var osc1SpectralMorphType = 0
+    @Published var osc1SpectralMorphAmount: Float = 0.5
+    @Published var osc1DistortionType = 0
+    @Published var osc1DistortionAmount: Float = 0.5
+    @Published var osc1Destination = 0
+    @Published var osc1FilterRoute = 0
+    @Published var osc1DisplayFrames: [[Float]] = []
+    @Published var osc1WavetableName = "Init"
 
-struct VitalKnob: View {
-    let label: String
-    @Binding var value: Float
-    var size: CGFloat = 44
-    var color: Color = VitalColors.accent
-    /// Vital parameter name. When set, the knob accepts mod-source drops and shows a mod ring.
-    var modDestination: String? = nil
-    /// Ready-made formatted value ("1.2 kHz", "250 ms"). Overrides the automatic text.
-    var valueText: String? = nil
-    /// Real range behind the 0…1 knob. The default 0…1 is shown and typed as 0–100 %.
-    var minValue: Float = 0
-    var maxValue: Float = 1
-    /// Unit suffix for real-range values ("st", "Hz", "s").
-    var unit: String = ""
-    /// Small monospaced value readout under the label (always visible).
-    var showsValue: Bool = false
-    /// Puts the readout on the same row as the label, for panels with no spare height.
-    var compactValue: Bool = false
-    /// Converts a number typed in the entry popover into a 0…1 knob value (custom mappings).
-    var textToValue: ((Double) -> Float)? = nil
+    @Published var osc2On = false
+    @Published var osc2Level: Float = 0
+    @Published var osc2Pan: Float = 0.5
+    @Published var osc2Transpose: Float = 0
+    @Published var osc2WaveForm = 0
+    @Published var osc2WaveFrame: Float = 0
+    @Published var osc2UnisonVoices = 1
+    @Published var osc2UnisonDetune: Float = 0.4472
+    @Published var osc2DetunePower: Float = 0.65
+    @Published var osc2Phase: Float = 0.5
+    @Published var osc2RandomPhase: Float = 1.0
+    @Published var osc2SpectralMorphType = 0
+    @Published var osc2SpectralMorphAmount: Float = 0.5
+    @Published var osc2DistortionType = 0
+    @Published var osc2DistortionAmount: Float = 0.5
+    @Published var osc2Destination = 0
+    @Published var osc2FilterRoute = 0
+    @Published var osc2DisplayFrames: [[Float]] = []
+    @Published var osc2WavetableName = "Init"
 
-    @Environment(\.auModEngine) private var engine
-    @State private var dragStartValue: Float? = nil
-    @State private var isDragging = false
-    @State private var showEntry = false
-    @GestureState private var touching = false
+    @Published var osc3On = false
+    @Published var osc3Level: Float = 0
+    @Published var osc3Pan: Float = 0.5
+    @Published var osc3Transpose: Float = 0
+    @Published var osc3WaveForm = 0
+    @Published var osc3WaveFrame: Float = 0
+    @Published var osc3UnisonVoices = 1
+    @Published var osc3UnisonDetune: Float = 0.4472
+    @Published var osc3DetunePower: Float = 0.65
+    @Published var osc3Phase: Float = 0.5
+    @Published var osc3RandomPhase: Float = 1.0
+    @Published var osc3SpectralMorphType = 0
+    @Published var osc3SpectralMorphAmount: Float = 0.5
+    @Published var osc3DistortionType = 0
+    @Published var osc3DistortionAmount: Float = 0.5
+    @Published var osc3Destination = 0
+    @Published var osc3FilterRoute = 0
+    @Published var osc3DisplayFrames: [[Float]] = []
+    @Published var osc3WavetableName = "Init"
 
-    private var angle: Double { Double(value) * 270.0 - 135.0 }
+    // MARK: Sample
+    @Published var sampleOn = false
+    @Published var sampleLevel: Float = 0.7071
+    @Published var samplePan: Float = 0.5
+    @Published var sampleTranspose: Float = 0
+    @Published var sampleLoop = true
+    @Published var sampleBounce = false
+    @Published var sampleKeytrack = false
+    @Published var sampleDisplayFrames: [Float] = []
 
-    private var isPercentRange: Bool { minValue == 0 && maxValue == 1 }
+    // MARK: Filters
+    @Published var filter1On = true
+    @Published var filterCutoff: Float = 100
+    @Published var filterResonance: Float = 0.10
+    @Published var filterDrive: Float = 0
+    @Published var filterModel = 0
+    @Published var filter1Blend: Float = 0
+    @Published var filter1Style = 0
 
-    /// Text shown in the bubble and in the subtitle.
-    private var displayText: String {
-        if let valueText { return valueText }
-        if isPercentRange { return "\(Int((value * 100).rounded()))%" }
-        let real = minValue + value * (maxValue - minValue)
-        return Self.formatReal(real, low: minValue, high: maxValue, unit: unit)
+    @Published var filter2On: Bool = false
+    @Published var filter2Cutoff: Float = 100
+    @Published var filter2Resonance: Float = 0.10
+    @Published var filter2Drive: Float = 0
+    @Published var filter2Model = 0
+    @Published var filter2Blend: Float = 0
+    @Published var filter2Style = 0
+    /// Serum-style selector state (nil: style outside the list).
+    @Published var filter1Slope: FilterSlope? = .low12
+    @Published var filter2Slope: FilterSlope? = .low12
+    /// Same values as osc destinations: 0 F1, 1 F2, 2 F1+2, 3 FX, 4 OUT.
+    @Published var sampleDestination = 3
+    /// filter_2_filter_input: filter 1 output feeds filter 2.
+    @Published var filter2FromFilter1 = false
+
+    /// Low 6 and Low 18 can't be told apart from the engine style alone, so the
+    /// choice is remembered per audio unit while the extension process lives.
+    private struct SlopeMemory {
+        let slope: FilterSlope
+        let cutoff: Float
     }
-
-    private static func formatReal(_ v: Float, low: Float, high: Float, unit: String) -> String {
-        let span = abs(high - low)
-        let decimals = span >= 100 ? 0 : (span >= 10 ? 1 : 2)
-        let factor = pow(10.0, Double(decimals))
-        var rounded = (Double(v) * factor).rounded() / factor
-        if rounded == 0 { rounded = 0 }   // no "-0.0"
-        let body = String(format: low < 0 ? "%+.\(decimals)f" : "%.\(decimals)f", rounded)
-        return unit.isEmpty ? body : body + " " + unit
-    }
-
-    private var entryHint: String {
-        func g(_ x: Float) -> String { String(format: "%g", Double(x)) }
-        if textToValue == nil && isPercentRange { return "0 – 100 %" }
-        let range = "\(g(minValue)) … \(g(maxValue))"
-        return unit.isEmpty ? range : range + " " + unit
-    }
-
-    private func applyTyped(_ typed: Double) {
-        let normalized: Float
-        if let textToValue {
-            normalized = textToValue(typed)
-        } else if isPercentRange {
-            normalized = Float(typed / 100)
-        } else if maxValue != minValue {
-            normalized = (Float(typed) - minValue) / (maxValue - minValue)
-        } else {
-            return
-        }
-        guard normalized.isFinite else { return }
-        dragStartValue = nil
-        value = max(0, min(1, normalized))
-    }
-
-    private var subtitle: some View {
-        Text(displayText)
-            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-            .foregroundColor(VitalColors.bodyText.opacity(0.85))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .frame(height: 11)
-    }
-
-    @ViewBuilder
-    private var caption: some View {
-        if showsValue && compactValue && !label.isEmpty {
-            HStack(spacing: 3) {
-                VitalKnobLabel(label)
-                subtitle
-            }
-        } else {
-            if !label.isEmpty {
-                VitalKnobLabel(label)
-            }
-            if showsValue {
-                subtitle
-            }
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 4) {
-            ZStack {
-                Circle()
-                    .trim(from: 0.0, to: 0.75)
-                    .stroke(VitalColors.rotaryBorder,
-                            style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(135))
-                Circle()
-                    .trim(from: 0.0, to: CGFloat(value) * 0.75)
-                    .stroke(color, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(135))
-                Circle()
-                    .fill(VitalColors.rotaryBody)
-                    .overlay(Circle().stroke(VitalColors.rotaryBorder, lineWidth: 1))
-                    .padding(5)
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 3, height: 3)
-                    .offset(y: -(size / 2 - 9))
-                    .rotationEffect(.degrees(angle))
-            }
-            .frame(width: size, height: size)
-            .background(
-                KnobBubbleAnchor(isActive: isDragging, name: label, value: displayText, color: color)
-                    .allowsHitTesting(false)
-            )
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($touching) { _, state, _ in state = true }
-                    .onChanged { g in
-                        // Always start from the live value: it may have been typed or loaded.
-                        if dragStartValue == nil { dragStartValue = value }
-                        if !isDragging && (abs(g.translation.height) > 2 || abs(g.translation.width) > 2) {
-                            isDragging = true
-                        }
-                        if g.translation.height != 0 {
-                            let delta = Float(-g.translation.height / 200)
-                            value = max(0, min(1, (dragStartValue ?? value) + delta))
-                        }
-                    }
-                    .onEnded { _ in
-                        dragStartValue = nil
-                        isDragging = false
-                    }
-            )
-            .onChange(of: touching) { isTouching in
-                // GestureState resets on cancel too, so the bubble can never stay stuck.
-                if !isTouching {
-                    dragStartValue = nil
-                    isDragging = false
-                }
-            }
-            .simultaneousGesture(
-                TapGesture(count: 2).onEnded {
-                    guard engine?.armedModSource == nil else { return }
-                    isDragging = false
-                    showEntry = true
-                }
-            )
-            .popover(isPresented: $showEntry) {
-                KnobValueEntry(
-                    title: label.isEmpty ? "VALOR" : label,
-                    current: displayText,
-                    hint: entryHint,
-                    allowsNegative: minValue < 0,
-                    accent: color,
-                    onApply: { typed in
-                        applyTyped(typed)
-                        showEntry = false
-                    },
-                    onCancel: { showEntry = false }
-                )
-            }
-            .modifier(KnobModRingModifier(destination: modDestination, value: value, size: size))
-            caption
-        }
-        .modifier(KnobModDropModifier(destination: modDestination))
-    }
-}
-
-// MARK: - Knob: exact value entry (double tap)
-
-private struct KnobValueEntry: View {
-    let title: String
-    let current: String
-    let hint: String
-    let allowsNegative: Bool
-    let accent: Color
-    let onApply: (Double) -> Void
-    let onCancel: () -> Void
-
-    @State private var text = ""
-    @FocusState private var focused: Bool
-
-    private func apply() {
-        let cleaned = text
-            .replacingOccurrences(of: ",", with: ".")
-            .replacingOccurrences(of: "%", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let typed = Double(cleaned), typed.isFinite else {
-            onCancel()
-            return
-        }
-        onApply(typed)
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 9, weight: .bold))
-                .tracking(1)
-                .foregroundColor(VitalColors.labelText)
-            TextField(current, text: $text)
-                .focused($focused)
-                .multilineTextAlignment(.center)
-                .textFieldStyle(.plain)
-                .font(.system(size: 18, weight: .bold, design: .monospaced))
-                .foregroundColor(accent)
-                .padding(.vertical, 8)
-                .background(VitalColors.widgetBg)
-                .cornerRadius(6)
-                #if os(iOS)
-                .keyboardType(allowsNegative ? .numbersAndPunctuation : .decimalPad)
-                #endif
-                .onSubmit { apply() }
-            Text(hint)
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundColor(VitalColors.labelText)
-            HStack(spacing: 8) {
-                Button(action: onCancel) {
-                    Text("CANCELAR")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(VitalColors.labelText)
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .background(VitalColors.bodyHeading)
-                        .cornerRadius(5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Button(action: apply) {
-                    Text("APLICAR")
-                        .font(.system(size: 9, weight: .black))
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .background(accent)
-                        .cornerRadius(5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(12)
-        .frame(width: 210)
-        .background(VitalColors.background)
-        .onAppear { DispatchQueue.main.async { focused = true } }
-    }
-}
-
-// MARK: - Knob: floating value bubble
-
-#if canImport(UIKit)
-
-/// Dark capsule with a glowing border. Lives in the UIWindow, so no SwiftUI clip
-/// (rounded panels, ScrollViews) can cut it off.
-private final class KnobBubbleView: UIView {
-    private let nameLabel = UILabel()
-    private let valueLabel = UILabel()
-    private let padH: CGFloat = 14
-    private let padV: CGFloat = 6
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isUserInteractionEnabled = false
-        isHidden = true
-        backgroundColor = UIColor(white: 0.06, alpha: 0.96)
-        layer.borderWidth = 1.5
-        layer.shadowOpacity = 0.6
-        layer.shadowRadius = 8
-        layer.shadowOffset = .zero
-        nameLabel.font = UIFont.systemFont(ofSize: 8, weight: .bold)
-        nameLabel.textColor = UIColor(white: 0.66, alpha: 1)
-        nameLabel.textAlignment = .center
-        valueLabel.font = UIFont.monospacedSystemFont(ofSize: 16, weight: .bold)
-        valueLabel.textColor = .white
-        valueLabel.textAlignment = .center
-        addSubview(nameLabel)
-        addSubview(valueLabel)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    func configure(name: String, value: String, color: UIColor) {
-        nameLabel.text = name
-        nameLabel.isHidden = name.isEmpty
-        valueLabel.text = value
-        layer.borderColor = color.cgColor
-        layer.shadowColor = color.cgColor
-        let nameSize: CGSize = nameLabel.isHidden ? CGSize.zero : nameLabel.intrinsicContentSize
-        let valueSize = valueLabel.intrinsicContentSize
-        let width = max(max(nameSize.width, valueSize.width) + padH * 2, 60)
-        let gap: CGFloat = nameLabel.isHidden ? 0 : 1
-        let height = nameSize.height + gap + valueSize.height + padV * 2
-        bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        nameLabel.frame = CGRect(x: 0, y: padV, width: width, height: nameSize.height)
-        valueLabel.frame = CGRect(x: 0, y: padV + nameSize.height + gap, width: width, height: valueSize.height)
-        layer.cornerRadius = height / 2
-    }
-}
-
-/// One bubble shared by every knob.
-private final class KnobBubbleLayer {
-    static let shared = KnobBubbleLayer()
-
-    private let bubble = KnobBubbleView(frame: .zero)
-    private weak var owner: UIView?
-
-    /// The bubble floats 60 pt above the knob so the finger never covers the reading.
-    func show(owner: UIView, name: String, value: String, color: UIColor) {
-        guard let window = owner.window else { return }
-        self.owner = owner
-        bubble.configure(name: name, value: value, color: color)
-        if bubble.superview !== window { window.addSubview(bubble) }
-        window.bringSubviewToFront(bubble)
-
-        let anchor = owner.convert(owner.bounds, to: window)
-        let size = bubble.bounds.size
-        let lift: CGFloat = 60
-        var centerY = anchor.minY - lift
-        if centerY - size.height / 2 < window.safeAreaInsets.top + 4 {
-            centerY = anchor.maxY + lift   // no room above: flip below
-        }
-        let minX = size.width / 2 + 4
-        let maxX = window.bounds.width - size.width / 2 - 4
-        let centerX = maxX >= minX ? min(max(anchor.midX, minX), maxX) : window.bounds.midX
-        bubble.center = CGPoint(x: centerX, y: centerY)
-        bubble.isHidden = false
-    }
-
-    func hide(owner: UIView) {
-        guard self.owner === owner else { return }
-        self.owner = nil
-        bubble.isHidden = true
-    }
-}
-
-private final class KnobBubbleAnchorView: UIView {
-    override func willMove(toWindow newWindow: UIWindow?) {
-        super.willMove(toWindow: newWindow)
-        if newWindow == nil { KnobBubbleLayer.shared.hide(owner: self) }
-    }
-}
-
-private struct KnobBubbleAnchor: UIViewRepresentable {
-    let isActive: Bool
-    let name: String
-    let value: String
-    let color: Color
-
-    func makeUIView(context: Context) -> KnobBubbleAnchorView {
-        let view = KnobBubbleAnchorView()
-        view.isUserInteractionEnabled = false
-        view.backgroundColor = .clear
-        return view
-    }
-
-    func updateUIView(_ uiView: KnobBubbleAnchorView, context: Context) {
-        if isActive {
-            KnobBubbleLayer.shared.show(owner: uiView, name: name, value: value, color: UIColor(color))
-        } else {
-            KnobBubbleLayer.shared.hide(owner: uiView)
-        }
-    }
-}
-
-#else
-
-private struct KnobBubbleAnchor: View {
-    let isActive: Bool
-    let name: String
-    let value: String
-    let color: Color
-
-    var body: some View { Color.clear }
-}
-
-#endif
-
-// MARK: - Modulation: drag & drop + knob rings
-
-private struct AUModEngineKey: EnvironmentKey {
-    static let defaultValue: VitalAUViewModel? = nil
-}
-
-extension EnvironmentValues {
-    /// Engine used by knobs for drag & drop and mod rings (set once in ContentView).
-    var auModEngine: VitalAUViewModel? {
-        get { self[AUModEngineKey.self] }
-        set { self[AUModEngineKey.self] = newValue }
-    }
-}
-
-/// Drag payload for ENV / LFO / RND / MACRO labels.
-enum AUModSourceDrag {
-    static let prefix = "vitalmod:"
-
-    static func provider(_ source: String) -> NSItemProvider {
-        NSItemProvider(object: (prefix + source) as NSString)
-    }
-
-    static func source(from text: String) -> String? {
-        text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : nil
-    }
-
-    /// Compact badge name: env_1 → E1, lfo_2 → L2, random_3 → R3, macro_control_4 → M4.
-    static func shortName(_ source: String) -> String {
-        let number = source.split(separator: "_").last.map(String.init) ?? ""
-        if source.hasPrefix("env_") { return "E" + number }
-        if source.hasPrefix("lfo_") { return "L" + number }
-        if source.hasPrefix("random_") { return "R" + number }
-        if source.hasPrefix("macro_control_") { return "M" + number }
-        if source == "mod_wheel" { return "MW" }
-        return String(source.prefix(3)).uppercased()
-    }
-
-    static func longName(_ source: String) -> String {
-        source.replacingOccurrences(of: "macro_control", with: "macro")
-            .replacingOccurrences(of: "random", with: "rnd")
-            .replacingOccurrences(of: "_", with: " ")
-            .uppercased()
-    }
-}
-
-extension View {
-    /// Makes a source label draggable onto any knob (touch and hold, then drag).
-    func modSourceDrag(_ source: String) -> some View {
-        onDrag { AUModSourceDrag.provider(source) }
-    }
-}
-
-private struct ModSourceDropDelegate: DropDelegate {
-    @Binding var isTargeted: Bool
-    let onSource: @MainActor (String) -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [UTType.utf8PlainText])
-    }
-
-    func dropEntered(info: DropInfo) { isTargeted = true }
-
-    func dropExited(info: DropInfo) { isTargeted = false }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
-
-    func performDrop(info: DropInfo) -> Bool {
-        isTargeted = false
-        guard let provider = info.itemProviders(for: [UTType.utf8PlainText]).first else { return false }
-        let deliver = onSource
-        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let text = object as? NSString,
-                  let source = AUModSourceDrag.source(from: text as String) else { return }
-            Task { @MainActor in deliver(source) }
-        }
-        return true
-    }
-}
-
-// MARK: - Modulation: Tap-to-Assign (finger, no mouse)
-
-/// Double tap or long press on a source label arms it.
-private struct AUModTapArmModifier: ViewModifier {
-    let source: String
-    @Environment(\.auModEngine) private var engine
-
-    func body(content: Content) -> some View {
-        content
-            .simultaneousGesture(TapGesture(count: 2).onEnded { engine?.armModSource(source) })
-            .simultaneousGesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in
-                engine?.armModSource(source)
-            })
-    }
-}
-
-extension View {
-    func modTapArm(_ source: String) -> some View {
-        modifier(AUModTapArmModifier(source: source))
-    }
-}
-
-/// Small LINK button: the most reliable way to arm a source by touch.
-struct AUModLinkButton: View {
-    let source: String
-    var compact: Bool = false
-    @Environment(\.auModEngine) private var engine
-
-    var body: some View {
-        Button { engine?.armModSource(source) } label: {
-            Group {
-                if compact {
-                    Image(systemName: "link")
-                        .font(.system(size: 8, weight: .black))
-                        .frame(width: 18, height: 18)
-                } else {
-                    Text("LINK")
-                        .font(.system(size: 8, weight: .black))
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                }
-            }
-            .foregroundColor(.black)
-            .background(VitalColors.modRing)
-            .cornerRadius(3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// Green banner shown while a source is armed.
-struct AUModAssignBanner: View {
-    let source: String
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text("Toca una perilla para conectar \(AUModSourceDrag.longName(source))")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(.black)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Button(action: onCancel) {
-                Text("Cancelar")
-                    .font(.system(size: 12, weight: .black))
-                    .foregroundColor(VitalColors.modRing)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Color.black)
-                    .cornerRadius(4)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(VitalColors.modRing)
-        .cornerRadius(6)
-        .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
-        .padding(.horizontal, 8)
-    }
-}
-
-/// Covers a knob while a source is armed: one tap connects it, without moving the knob.
-private struct AUModAssignOverlay: View {
-    @ObservedObject var engine: VitalAUViewModel
-    let destination: String
-
-    var body: some View {
-        if engine.armedModSource != nil {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(VitalColors.modRing.opacity(0.18))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(VitalColors.modRing, lineWidth: 1.5))
-                .padding(-3)
-                .contentShape(Rectangle())
-                .onTapGesture { engine.assignArmedModulation(to: destination) }
-        }
-    }
-}
-
-private struct KnobModDropModifier: ViewModifier {
-    let destination: String?
-    @Environment(\.auModEngine) private var engine
-    @State private var isTargeted = false
-
-    func body(content: Content) -> some View {
-        if let destination, let engine {
-            content
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isTargeted ? VitalColors.modRing : Color.clear, lineWidth: 2)
-                        .padding(-3)
-                        .allowsHitTesting(false)
-                )
-                .overlay(AUModAssignOverlay(engine: engine, destination: destination))
-                .onDrop(of: [UTType.utf8PlainText], delegate: ModSourceDropDelegate(
-                    isTargeted: $isTargeted,
-                    onSource: { source in
-                        engine.assignModulation(source: source, destination: destination)
-                    }
-                ))
-        } else {
-            content
-        }
-    }
-}
-
-private struct KnobModRingModifier: ViewModifier {
-    let destination: String?
-    let value: Float
-    let size: CGFloat
-    @Environment(\.auModEngine) private var engine
-
-    func body(content: Content) -> some View {
-        if let destination, let engine {
-            content.overlay(
-                ModRingLayer(engine: engine, destination: destination, value: value, size: size)
-            )
-        } else {
-            content
-        }
-    }
-}
-
-/// Annulus used as the ring's touch area, so the knob centre still moves the knob itself.
-private struct ModRingHitShape: Shape {
-    let innerRadius: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        var p = Path()
-        p.addEllipse(in: rect)
-        p.addEllipse(in: CGRect(x: rect.midX - innerRadius, y: rect.midY - innerRadius,
-                                width: innerRadius * 2, height: innerRadius * 2))
-        return p
-    }
-}
-
-/// Green modulation range around a knob. Slide up/down or tap on it to set the amount.
-private struct ModRingLayer: View {
-    @ObservedObject var engine: VitalAUViewModel
-    let destination: String
-    let value: Float
-    let size: CGFloat
-
-    @State private var selectedSource: String? = nil
-    @State private var startAmount: Float = 0
-    @State private var isSliding = false
-
-    var body: some View {
-        let connections = engine.modulations(to: destination)
-        if let active = activeConnection(in: connections) {
-            ZStack {
-                ring(active)
-                badge(active, connections: connections)
-                    .offset(x: size / 2 + 2, y: -(size / 2))
-            }
-        }
-    }
-
-    private func activeConnection(in list: [ModConnection]) -> ModConnection? {
-        list.first { $0.source == selectedSource }
-            ?? list.first { $0.amount != 0 }
-            ?? list.first
-    }
-
-    private func ring(_ c: ModConnection) -> some View {
-        let end = c.bipolar ? value + c.amount / 2 : value + c.amount
-        let start = c.bipolar ? value - c.amount / 2 : value
-        let low = CGFloat(max(0, min(1, min(start, end))))
-        let high = CGFloat(max(0, min(1, max(start, end))))
-        let diameter = size + 8
-        let side = size + 16
-        let dotAngle = Double(max(0, min(1, end))) * 270.0 - 135.0
-
-        return ZStack {
-            Circle()
-                .trim(from: 0, to: 0.75)
-                .stroke(VitalColors.modRing.opacity(0.22), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                .rotationEffect(.degrees(135))
-                .frame(width: diameter, height: diameter)
-            Circle()
-                .trim(from: low * 0.75, to: high * 0.75)
-                .stroke(VitalColors.modRing, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                .rotationEffect(.degrees(135))
-                .frame(width: diameter, height: diameter)
-            Circle()
-                .fill(VitalColors.modRing)
-                .frame(width: 4.5, height: 4.5)
-                .offset(y: -diameter / 2)
-                .rotationEffect(.degrees(dotAngle))
-        }
-        .opacity(c.bypass ? 0.35 : 1)
-        .frame(width: side, height: side)
-        .contentShape(ModRingHitShape(innerRadius: max(8, size / 2 - 3)), eoFill: true)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { g in
-                    if g.translation == .zero {
-                        startAmount = c.amount
-                        selectedSource = c.source
-                        isSliding = false
-                    }
-                    if abs(g.translation.height) > 3 { isSliding = true }
-                    if isSliding {
-                        setAmount(startAmount + Float(-g.translation.height / 200), source: c.source)
-                    }
-                }
-                .onEnded { g in
-                    // A tap (no slide) moves the end of the range to the tapped position.
-                    if !isSliding && abs(g.translation.width) < 6 && abs(g.translation.height) < 6 {
-                        let dx = Double(g.location.x - side / 2)
-                        let dy = Double(g.location.y - side / 2)
-                        let degrees = atan2(dx, -dy) * 180 / Double.pi
-                        let position = Float(max(0, min(1, (degrees + 135) / 270)))
-                        let offset = position - value
-                        let amount = c.bipolar ? abs(offset) * 2 * (c.amount < 0 ? -1 : 1) : offset
-                        setAmount(amount, source: c.source)
-                    }
-                    isSliding = false
-                }
-        )
-    }
-
-    private func setAmount(_ amount: Float, source: String) {
-        engine.setRingModulation(source: source, destination: destination, amount: amount)
-    }
-
-    /// Source name (amount while sliding). Opens a menu to pick a source, flip polarity or remove.
-    private func badge(_ active: ModConnection, connections: [ModConnection]) -> some View {
-        let extra = connections.count > 1 ? "+\(connections.count - 1)" : ""
-        let text = isSliding ? active.amountPercentText : AUModSourceDrag.shortName(active.source) + extra
-        return Menu {
-            ForEach(connections) { c in
-                Button { selectedSource = c.source } label: {
-                    Label("\(AUModSourceDrag.longName(c.source))  \(c.amountPercentText)",
-                          systemImage: c.source == active.source ? "checkmark" : "waveform")
-                }
-            }
-            Divider()
-            Button(active.bipolar ? "Set Unipolar" : "Set Bipolar") {
-                engine.setModulationBipolar(source: active.source, destination: destination, !active.bipolar)
-            }
-            Button(role: .destructive) {
-                engine.removeRingModulation(source: active.source, destination: destination)
-                selectedSource = nil
-            } label: {
-                Label("Remove \(AUModSourceDrag.longName(active.source))", systemImage: "trash")
-            }
-        } label: {
-            Text(text)
-                .font(.system(size: 6.5, weight: .black, design: .monospaced))
-                .foregroundColor(.black)
-                .fixedSize()
-                .padding(.horizontal, 2.5).padding(.vertical, 1.5)
-                .background(VitalColors.modRing)
-                .cornerRadius(2)
-        }
-    }
-}
-
-/// Desktop-style knob caption: light text on a dark recessed tag.
-struct VitalKnobLabel: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 7, weight: .semibold))
-            .tracking(0.5)
-            .foregroundColor(Color(white: 0.92))
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color(white: 0.11))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 2)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-            )
-    }
-}
-
-/// Vertical module title strip (OSC 1 / SMP) matching desktop Vital.
-struct VitalVerticalTitle: View {
-    let title: String
-    @Binding var isOn: Bool
-    var color: Color = VitalColors.accent
-    /// Compact mode for short rows (SAMPLE) so the power LED isn't clipped.
-    var compact: Bool = false
-
-    var body: some View {
-        VStack(spacing: compact ? 4 : 0) {
-            Circle()
-                .fill(isOn ? color : VitalColors.powerOff)
-                .frame(width: compact ? 9 : 8, height: compact ? 9 : 8)
-                .shadow(color: isOn ? color.opacity(0.85) : .clear, radius: 4)
-                .frame(width: 20, height: compact ? 20 : 24)
-                .contentShape(Rectangle())
-                .onTapGesture { isOn.toggle() }
-                .padding(.top, compact ? 4 : 6)
-
-            if !compact { Spacer(minLength: 2) }
-
-            Text(title)
-                .font(.system(size: compact ? 9 : 10, weight: .bold))
-                .tracking(1.2)
-                .foregroundColor(isOn ? VitalColors.bodyText : VitalColors.labelText)
-                .fixedSize()
-                .rotationEffect(.degrees(-90))
-                .frame(width: 18, height: compact ? 36 : 72)
-
-            if !compact { Spacer(minLength: 2) }
-        }
-        .frame(width: 24)
-        .frame(maxHeight: .infinity)
-        .background(VitalColors.bodyHeading)
-        .overlay(Rectangle().frame(width: 1)
-            .foregroundColor(VitalColors.panelEdge), alignment: .trailing)
-    }
-}
-
-/// Sample / audio buffer waveform viewer (desktop SMP style).
-struct SampleWaveformView: View {
-    var samples: [Float]
-    var color: Color = VitalColors.accent
-    var active: Bool = true
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let mid = h * 0.5
-            let amp = mid * 0.78
-
-            // Center line
-            var midLine = Path()
-            midLine.move(to: .init(x: 0, y: mid))
-            midLine.addLine(to: .init(x: w, y: mid))
-            ctx.stroke(midLine, with: .color(Color.white.opacity(0.06)), lineWidth: 1)
-
-            guard !samples.isEmpty else {
-                // Empty placeholder: quiet noise hint
-                var path = Path()
-                let steps = Int(w)
-                for i in 0...steps {
-                    let t = Double(i) / Double(max(steps, 1))
-                    let n = sin(t * 40) * 0.08 + sin(t * 97) * 0.04
-                    let y = mid - n * amp
-                    if i == 0 { path.move(to: .init(x: t * w, y: y)) }
-                    else { path.addLine(to: .init(x: t * w, y: y)) }
-                }
-                ctx.stroke(path, with: .color(color.opacity(0.25)),
-                           style: StrokeStyle(lineWidth: 1, lineCap: .round))
-                return
-            }
-
-            var path = Path()
-            let n = samples.count
-            for i in 0..<Int(w) {
-                let idx = min(n - 1, i * n / max(Int(w), 1))
-                let y = mid - Double(samples[idx]) * amp
-                if i == 0 { path.move(to: .init(x: Double(i), y: y)) }
-                else { path.addLine(to: .init(x: Double(i), y: y)) }
-            }
-            var fill = path
-            fill.addLine(to: .init(x: w, y: mid))
-            fill.addLine(to: .init(x: 0, y: mid))
-            fill.closeSubpath()
-            ctx.fill(fill, with: .color(color.opacity(active ? 0.22 : 0.08)))
-            ctx.stroke(path, with: .color(color.opacity(active ? 0.25 : 0.1)),
-                       style: StrokeStyle(lineWidth: 4, lineCap: .round))
-            ctx.stroke(path, with: .color(color.opacity(active ? 0.95 : 0.4)),
-                       style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 3)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.45), lineWidth: 1))
-        )
-        .opacity(active ? 1 : 0.45)
-    }
-}
-
-// MARK: - Waveform display
-
-struct WavetableView: View {
-    var waveShape: Int = 0
-    var color: Color = VitalColors.accent
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let mid = h * 0.5, amp = mid * 0.72
-            let cycles = 3.0
-            var path = Path()
-            var started = false
-            let steps = Int(w * 2)
-            for i in 0...steps {
-                let t = Double(i) / Double(steps)
-                let phase = (t * cycles).truncatingRemainder(dividingBy: 1.0)
-                let x = t * w
-                let y: Double
-                switch waveShape {
-                case 0:  y = mid + (phase * 2 - 1) * amp
-                case 1:  y = mid - sin(phase * .pi * 2) * amp
-                case 2:  y = mid - (phase < 0.5 ? (phase * 4 - 1) : (3 - phase * 4)) * amp
-                default: y = mid - (phase < 0.5 ? 1.0 : -1.0) * amp
-                }
-                if !started { path.move(to: .init(x: x, y: y)); started = true }
-                else        { path.addLine(to: .init(x: x, y: y)) }
-            }
-            var fill = path
-            fill.addLine(to: .init(x: w, y: h))
-            fill.addLine(to: .init(x: 0, y: h))
-            fill.closeSubpath()
-            ctx.fill(fill, with: .color(color.opacity(0.18)))
-            ctx.stroke(path, with: .color(color.opacity(0.2)),
-                       style: StrokeStyle(lineWidth: 5, lineCap: .round))
-            ctx.stroke(path, with: .color(color.opacity(0.9)),
-                       style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 3)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.45), lineWidth: 1))
-        )
-    }
-}
-
-// MARK: - Wavetable 3D
-
-struct Wavetable3DView: View {
-    var frames: [[Float]]
-    var color: Color = VitalColors.accent
-
-    private var slices: [[Float]] {
-        guard !frames.isEmpty else { return [] }
-        let n = min(8, frames.count)
-        if frames.count <= n { return frames }
-        return (0..<n).map { i in
-            let idx = i * (frames.count - 1) / max(n - 1, 1)
-            return frames[min(idx, frames.count - 1)]
-        }
-    }
-
-    var body: some View {
-        Canvas { ctx, size in
-            let s = slices
-            let n = s.count
-            guard n > 0 else { return }
-            let w = size.width, h = size.height
-            let depthY  = n > 1 ? h * 0.28 / Double(n - 1) : 0.0
-            let depthX  = n > 1 ? w * 0.12 / Double(n - 1) : 0.0
-            let drawW   = w - depthX * Double(n - 1)
-            let amp     = (h - depthY * Double(n - 1)) * 0.40
-            let frontMY = h * 0.70
-            for fi in 0..<n {
-                let slice = s[fi]
-                let t     = Double(fi) / Double(max(n - 1, 1))
-                let depth = Double(n - 1 - fi)
-                let origX = depth * depthX
-                let midY  = frontMY - depth * depthY
-                let opacity = 0.25 + 0.75 * t
-                var path = Path()
-                let ns = slice.count
-                guard ns > 1 else { continue }
-                for si in 0...Int(drawW) {
-                    let pct  = Double(si) / drawW
-                    let sIdx = min(Int(pct * Double(ns - 1)), ns - 1)
-                    let py   = midY - Double(slice[sIdx]) * amp
-                    let px   = origX + Double(si)
-                    if si == 0 { path.move(to: .init(x: px, y: py)) }
-                    else       { path.addLine(to: .init(x: px, y: py)) }
-                }
-                ctx.stroke(path, with: .color(color.opacity(opacity * 0.22)),
-                           style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                ctx.stroke(path, with: .color(color.opacity(opacity)),
-                           style: StrokeStyle(lineWidth: fi == n - 1 ? 1.5 : 1.0,
-                                              lineCap: .round))
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 3)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.45), lineWidth: 1))
-        )
-    }
-}
-
-// MARK: - Filter curve
-
-struct FilterCurveView: View {
-    var cutoff: Float = 0.5
-    var resonance: Float = 0.5
-    var color: Color = VitalColors.accent
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            for t in [0.25, 0.5, 0.75] {
-                var g = Path()
-                g.move(to: .init(x: t * w, y: 0))
-                g.addLine(to: .init(x: t * w, y: h))
-                ctx.stroke(g, with: .color(.white.opacity(0.05)), lineWidth: 1)
-                var gh = Path()
-                gh.move(to: .init(x: 0, y: t * h))
-                gh.addLine(to: .init(x: w, y: t * h))
-                ctx.stroke(gh, with: .color(.white.opacity(0.05)), lineWidth: 1)
-            }
-            var path = Path()
-            let cutX = Double(cutoff)
-            let res  = Double(resonance)
-            for i in 0...Int(w) {
-                let t    = Double(i) / w
-                let dist = t - cutX
-                let peak = res * 2.2 * exp(-dist * dist / 0.0025)
-                let roll = dist > 0 ? -dist * 4.8 : 0.0
-                let gain = max(0.0, min(1.0, 0.5 + (roll + peak) / 3.5))
-                let y    = h * (1.0 - gain * 0.85 + 0.05)
-                if i == 0 { path.move(to: .init(x: t * w, y: y)) }
-                else       { path.addLine(to: .init(x: t * w, y: y)) }
-            }
-            var fill = path
-            fill.addLine(to: .init(x: w, y: h))
-            fill.addLine(to: .init(x: 0,  y: h))
-            fill.closeSubpath()
-            ctx.fill(fill, with: .color(color.opacity(0.45)))
-            ctx.stroke(path, with: .color(color.opacity(0.22)),
-                       style: StrokeStyle(lineWidth: 5, lineCap: .round))
-            ctx.stroke(path, with: .color(color.opacity(0.9)),
-                       style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            let cx = cutX * w
-            var mk = Path()
-            mk.move(to: .init(x: cx, y: 0))
-            mk.addLine(to: .init(x: cx, y: h))
-            ctx.stroke(mk, with: .color(color.opacity(0.35)),
-                       style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 3)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.45), lineWidth: 1))
-        )
-    }
-}
-
-// MARK: - Envelope shape (DAHDSR-aware)
-
-struct EnvelopeShapeView: View {
-    var delay: Float = 0
-    var attack: Float
-    var hold: Float = 0
-    var decay: Float
-    var sustain: Float
-    var release: Float
-    /// env_N_decay_power (-6…+6). 0 = straight line, negative = concave "L" fall, positive = convex.
-    var decayPower: Float = 0
-    var color: Color = VitalColors.accent
-
-    /// Vital's power scale: 0…1 in, 0…1 out, bent by `power`.
-    private static func powerScale(_ t: Double, _ power: Double) -> Double {
-        if abs(power) < 0.01 { return t }
-        return (exp(power * t) - 1) / (exp(power) - 1)
-    }
-
-    var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let pad = h * 0.1
-            let sustainHold = 0.18
-            let total = Double(delay + attack + hold + decay + release) + sustainHold + 0.001
-            let xDel = Double(delay) / total * w
-            let xA = xDel + Double(attack) / total * w
-            let xH = xA + Double(hold) / total * w
-            let xD = xH + Double(decay) / total * w
-            let xS = xD + sustainHold / total * w
-            let xR = min(w, xS + Double(release) / total * w)
-            let yT = pad, yB = h - pad
-            let yS = yT + (yB - yT) * (1.0 - Double(sustain))
-
-            var path = Path()
-            path.move(to: .init(x: 0, y: yB))
-            path.addLine(to: .init(x: xDel, y: yB))
-            path.addLine(to: .init(x: xA, y: yT))
-            path.addLine(to: .init(x: xH, y: yT))
-            let steps = 28
-            for k in 1...steps {
-                let t = Double(k) / Double(steps)
-                let p = Self.powerScale(t, Double(decayPower))
-                path.addLine(to: .init(x: xH + (xD - xH) * t, y: yT + (yS - yT) * p))
-            }
-            path.addLine(to: .init(x: xS, y: yS))
-            path.addLine(to: .init(x: xR, y: yB))
-
-            var fill = path
-            fill.addLine(to: .init(x: 0, y: yB))
-            fill.closeSubpath()
-            ctx.fill(fill, with: .color(color.opacity(0.12)))
-            ctx.stroke(path, with: .color(color.opacity(0.25)),
-                       style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-            ctx.stroke(path, with: .color(color.opacity(0.95)),
-                       style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 3)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.45), lineWidth: 1))
-        )
-    }
-}
-
-// MARK: - Shared constants
-
-private let waveNames = ["SAW", "SIN", "TRI", "SQ"]
-private let destNames = ["F1", "F2", "F1+2", "FX", "OUT"]
-private let filterModelNames = ["ANL", "DIR", "LAD", "DIG", "DIO", "FMT", "CMB", "PHS"]
-private let spectralMorphNames = [
-    "NONE", "VOC", "FORM", "HARM", "INH", "SMEAR", "RAND", "LP", "HP", "DISP", "SHEP", "SKEW"
-]
-private let distortionTypeNames = [
-    "NONE", "SYNC", "FORM", "QUANT", "BEND", "SQZ", "PULSE",
-    "FM A", "FM B", "FM S", "RM A", "RM B", "RM S"
-]
-private let randomStyleNames = ["PERLIN", "S&H", "SMOOTH", "WALK"]
-
-private func powerLED(on: Binding<Bool>, color: Color) -> some View {
-    Circle()
-        .fill(on.wrappedValue ? color : VitalColors.powerOff)
-        .frame(width: 8, height: 8)
-        .shadow(color: on.wrappedValue ? color.opacity(0.85) : .clear, radius: 4)
-        .frame(width: 16, height: 28)
-        .contentShape(Rectangle())
-        .onTapGesture { on.wrappedValue.toggle() }
-}
-
-private func sectionChrome<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-    content()
-        .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(VitalColors.body)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(VitalColors.panelEdge, lineWidth: 1)
-                )
-                .shadow(color: VitalColors.panelInset, radius: 0, x: 0, y: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-}
-
-/// Exact percentage label ("0 %" … "100 %") for knobs shown as a percent.
-private func percentLabel(_ v: Float) -> String { "\(Int((v * 100).rounded())) %" }
-
-/// Compact ◀ value ▶ stepper for tempo-synced rates (names come from the caller).
-private func tempoStepper(label: String, names: [String], value: Int, color: Color,
-                          onChange: @escaping (Int) -> Void) -> some View {
-    let maxIdx = max(0, names.count - 1)
-    let idx = min(max(value, 0), maxIdx)
-    return HStack(spacing: 0) {
-        VitalKnobLabel(label)
-        Button { onChange(max(0, idx - 1)) } label: {
-            Image(systemName: "chevron.left").font(.system(size: 8))
-                .foregroundColor(VitalColors.labelText).frame(width: 20, height: 22)
-        }.buttonStyle(.plain)
-        Text(names.isEmpty ? "" : names[idx])
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundColor(color)
-            .frame(minWidth: 34)
-        Button { onChange(min(maxIdx, idx + 1)) } label: {
-            Image(systemName: "chevron.right").font(.system(size: 8))
-                .foregroundColor(VitalColors.labelText).frame(width: 20, height: 22)
-        }.buttonStyle(.plain)
-    }
-    .background(VitalColors.widgetBg).cornerRadius(3)
-}
-
-// MARK: - Oscillator section (Vital columns)
-
-struct OscillatorSection: View {
-    let title: String
-    @Binding var isOn: Bool
-    @Binding var waveform: Int
-    @Binding var waveFrame: Float
-    @Binding var level: Float
-    @Binding var pan: Float
-    @Binding var transpose: Float   // real semitones, −48..+48
-    @Binding var destination: Int   // 0..4
-    @Binding var unisonVoices: Int
-    @Binding var unisonDetune: Float
-    @Binding var phase: Float
-    @Binding var spectralMorphType: Int
-    @Binding var spectralMorphAmount: Float
-    @Binding var distortionType: Int
-    @Binding var distortionAmount: Float
-    var displayFrames: [[Float]] = []
-    var wavetableName: String = "Init"
-    var knobSize: CGFloat = 28
-    var onWavetableLoaded: ((URL) -> Void)? = nil
-    /// Engine-driven TUNE knob position (0-1). When nil the knob keeps a local value.
-    var tuneValue: Float? = nil
-    var onTuneChanged: ((Float) -> Void)? = nil
-    var onEditWavetable: (() -> Void)? = nil
-    /// Unison BLEND (osc_N_unison_blend). The knob is hidden when nil.
-    var unisonBlend: Binding<Float>? = nil
-    /// DIRECT OUT switch. Hidden when nil.
-    var directOut: Binding<Bool>? = nil
-
-    @State private var tune: Float = 0.5
-    @State private var transDragStart: Int? = nil
-    @State private var showWavetablePicker = false
-    @State private var isDropTargeted = false
-    @State private var dropStatus: String? = nil
-
-    private var semitones: Int { Int(transpose.rounded()) }
-
-    /// "0 st", "-5 st", "+7 st"
-    private var semitoneText: String { semitones > 0 ? "+\(semitones) st" : "\(semitones) st" }
-
-    /// "(-2 oct)" on exact non-zero octaves, otherwise empty.
-    private var octaveText: String {
-        guard semitones != 0, semitones % 12 == 0 else { return "" }
-        let octaves = semitones / 12
-        return octaves > 0 ? "(+\(octaves) oct)" : "(\(octaves) oct)"
-    }
-
-    private func setSemitones(_ v: Int) {
-        let clamped = min(max(v, -48), 48)
-        if clamped != semitones { transpose = Float(clamped) }
-    }
-
-    /// 1-based number of this oscillator, parsed from its title ("OSC 2" → 2).
-    private var oscNumber: Int { Int(title.filter(\.isNumber)) ?? 1 }
-
-    /// Distortion names with the real FM/RM modulator, mirroring
-    /// ProducersModule::getFirst/SecondModulationIndex:
-    /// OSC1 → A=OSC2, B=OSC3 · OSC2 → A=OSC1, B=OSC3 · OSC3 → A=OSC1, B=OSC2.
-    private var distortionNames: [String] {
-        let n = oscNumber - 1
-        let firstIdx = (n == 0) ? 1 : 0
-        let secondIdx = (n == 1) ? 2 : firstIdx + 1
-        let a = "OSC \(firstIdx + 1)"
-        let b = "OSC \(secondIdx + 1)"
-        return [
-            "NONE", "SYNC", "FORM", "QUANT", "BEND", "SQZ", "PULSE",
-            "FM <- \(a)", "FM <- \(b)", "FM <- SMP",
-            "RM <- \(a)", "RM <- \(b)", "RM <- SMP"
-        ]
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            VitalVerticalTitle(title: title, isOn: $isOn, color: VitalColors.accent)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    // Level/Pan + Pitch packed tightly like desktop
-                    HStack(spacing: 0) {
-                        colPower
-                        colPitch
-                    }
-                    Divider().background(Color.white.opacity(0.08))
-                    colWave
-                    Divider().background(Color.white.opacity(0.08))
-                    colUnison
-                    Divider().background(Color.white.opacity(0.08))
-                    colPhase
-                    Divider().background(Color.white.opacity(0.08))
-                    colSpectral
-                    Divider().background(Color.white.opacity(0.08))
-                    colDistortion
-                }
-            }
-        }
-        .frame(height: 148)
-        .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(VitalColors.body)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isDropTargeted ? VitalColors.accent : VitalColors.panelEdge,
-                                lineWidth: isDropTargeted ? 2 : 1)
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-        .overlay(alignment: .bottom) {
-            if let dropStatus {
-                Text(dropStatus)
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(VitalColors.accent)
-                    .cornerRadius(3)
-                    .padding(.bottom, 4)
-                    .transition(.opacity)
-            }
-        }
-        .contentShape(Rectangle())
-        .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
-        // Files.app advertises audio/data/item — not always public.file-url.
-        .onDrop(of: Self.dropTypes, delegate: WavetableDropDelegate(
-            isTargeted: $isDropTargeted,
-            onLoad: { url in
-                guard onWavetableLoaded != nil else { return }
-                onWavetableLoaded?(url)
-                withAnimation { dropStatus = "Loaded \(url.deletingPathExtension().lastPathComponent)" }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                    withAnimation { dropStatus = nil }
-                }
-            }
-        ))
-        .fileImporter(
-            isPresented: $showWavetablePicker,
-            allowedContentTypes: Self.wavetableTypes,
-            onCompletion: { result in
-                guard case .success(let url) = result else { return }
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                onWavetableLoaded?(url)
-            }
-        )
-    }
-
-    private static let wavetableTypes: [UTType] = [
-        .audio, .json,
-        UTType(filenameExtension: "vital") ?? .data,
-        UTType(filenameExtension: "vitaltable") ?? .data
+    private static var slopeMemory: [ObjectIdentifier: [Int: SlopeMemory]] = [:]
+
+    // MARK: Envelopes
+    @Published var env1Attack: Float = 0.003
+    @Published var env1Hold: Float = 0
+    @Published var env1Decay: Float = 0.25
+    @Published var env1Sustain: Float = 0.70
+    @Published var env1Release: Float = 0.40
+
+    @Published var env2Attack: Float = 0.003
+    @Published var env2Hold: Float = 0
+    @Published var env2Decay: Float = 0.40
+    @Published var env2Sustain: Float = 0
+    @Published var env2Release: Float = 0.30
+
+    @Published var env3Attack: Float = 0
+    @Published var env3Hold: Float = 0
+    @Published var env3Decay: Float = 1
+    @Published var env3Sustain: Float = 1
+    @Published var env3Release: Float = 0.5476
+
+    @Published var env4Attack: Float = 0
+    @Published var env4Hold: Float = 0
+    @Published var env4Decay: Float = 1
+    @Published var env4Sustain: Float = 1
+    @Published var env4Release: Float = 0.5476
+
+    @Published var env5Attack: Float = 0
+    @Published var env5Hold: Float = 0
+    @Published var env5Decay: Float = 1
+    @Published var env5Sustain: Float = 1
+    @Published var env5Release: Float = 0.5476
+
+    @Published var env6Attack: Float = 0
+    @Published var env6Hold: Float = 0
+    @Published var env6Decay: Float = 1
+    @Published var env6Sustain: Float = 1
+    @Published var env6Release: Float = 0.5476
+
+    /// env_1_decay_power … env_6_decay_power, range -6…+6 (0 = linear, negative = concave "L" fall).
+    @Published var envDecayPower: [Float] = Array(repeating: 0, count: 6)
+
+    // MARK: LFOs
+    @Published var lfoRates: [Float] = Array(repeating: 0.25, count: 8)
+    @Published var lfoPhases: [Float] = Array(repeating: 0, count: 8)
+    @Published var lfoSyncs: [Int] = Array(repeating: 1, count: 8)
+    /// lfo_N_sync_type: 0 = Trigger, 1 = Sync, 2 = Envelope, 3 = Sustain Envelope.
+    @Published var lfoSyncTypes: [Int] = Array(repeating: 0, count: 8)
+    @Published var lfoAmounts: [Float] = [0.3, 0, 0, 0, 0, 0, 0, 0]
+    @Published var lfoTargets: [Int] = Array(repeating: 0, count: 8)
+    @Published var lfo1Rate: Float = 0.25
+    @Published var lfo1Amount: Float = 0.3
+    @Published var lfo1Target = 0
+
+    // MARK: Random / Macros
+    @Published var randomStyle: [Int] = Array(repeating: 0, count: 4)
+    @Published var randomRate: [Float] = Array(repeating: 0.5, count: 4)
+    @Published var macro: [Float] = Array(repeating: 0, count: 4)
+
+    // MARK: FX
+    @Published var chorusOn = false
+    @Published var chorusMix: Float = 0
+    @Published var chorusFeedback: Float = 0.5
+    @Published var chorusModDepth: Float = 0.5
+    @Published var chorusFrequency: Float = 0.333
+
+    @Published var compressorOn = false
+    /// compressor_enabled_bands: 3 = single band, 0 = multiband (1/2 = low-only / high-only).
+    @Published var compressorBands = 0
+    @Published var compressorMix: Float = 1
+    @Published var compressorAttack: Float = 0.5
+    @Published var compressorRelease: Float = 0.5
+
+    @Published var delayOn = false
+    @Published var delayMix: Float = 0
+    @Published var delayFeedback: Float = 0.5
+    @Published var delayFrequency: Float = 0.3636
+
+    @Published var distortionOn = false
+    @Published var distortionMix: Float = 0
+    @Published var distortionDrive: Float = 0.5
+    @Published var distortionType = 0
+
+    @Published var equalizerOn = false
+    @Published var equalizerLowGain: Float = 0
+    @Published var equalizerMidGain: Float = 0
+    @Published var equalizerHighGain: Float = 0
+
+    @Published var filterFxOn = false
+    @Published var filterFxCutoff: Float = 60
+    @Published var filterFxResonance: Float = 0.5
+
+    @Published var flangerOn = false
+    @Published var flangerDryWet: Float = 0
+    @Published var flangerFeedback: Float = 0.5
+    @Published var flangerCenter: Float = 64
+    @Published var flangerModDepth: Float = 0.5
+
+    @Published var phaserOn = false
+    @Published var phaserDryWet: Float = 0
+    @Published var phaserFeedback: Float = 0.5
+    @Published var phaserCenter: Float = 80
+    @Published var phaserModDepth: Float = 0.5
+
+    @Published var reverbOn = false
+    @Published var reverbMix: Float = 0
+    @Published var reverbSize: Float = 0.5
+    @Published var reverbDecay: Float = 0.5
+    @Published var reverbChorusAmount: Float = 0.2236
+
+    @Published var effectChainOrder: [Int] = Array(0..<9)
+
+    // MARK: Oscillator extras (standalone parity)
+    /// TUNE knob 0…1 → osc_N_tune −1…1
+    @Published var oscTune: [Float] = [0.5, 0.5, 0.5]
+    @Published var oscUnisonBlend: [Float] = [0.8, 0.8, 0.8]
+    @Published var oscStereoSpread: [Float] = [1, 1, 1]
+    /// Raw semitones 0…48
+    @Published var oscDetuneRange: [Float] = [2, 2, 2]
+    @Published var oscStackStyle: [Int] = [0, 0, 0]
+    private var osc3DestinationBeforeDirectOut = 0
+
+    static let directOutDestination = 4
+    static let stackStyleNames = [
+        "UNISON", "DROP 12", "DROP 24", "OCT", "2x OCT",
+        "POWER", "2x PWR", "MAJOR", "MINOR", "HARM", "ODD"
     ]
 
-    /// Broad set so Files / Finder drags are accepted (not just fileURL).
-    static let dropTypes: [UTType] = {
-        var types: [UTType] = [
-            .fileURL, .audio, .wav, .aiff, .mp3, .mpeg4Audio,
-            .json, .data, .item, .content
-        ]
-        if let t = UTType(filenameExtension: "vital") { types.append(t) }
-        if let t = UTType(filenameExtension: "vitaltable") { types.append(t) }
-        if let t = UTType(filenameExtension: "flac") { types.append(t) }
-        return types
-    }()
+    // MARK: Filter keytrack (0…1 → −1…1)
+    @Published var filter1Keytrack: Float = 0.5
+    @Published var filter2Keytrack: Float = 0.5
 
-    static let wavetableExtensions: Set<String> = [
-        "wav", "aif", "aiff", "flac", "caf", "mp3", "m4a",
-        "vital", "vitaltable", "json"
+    // MARK: Tempo / extra FX
+    static let tempoNames = [
+        "FRZ", "32/1", "16/1", "8/1", "4/1", "2/1", "1/1",
+        "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"
     ]
+    static let distortionFilterOrderNames = ["OFF", "PRE", "POST"]
+    @Published var lfoTempos: [Int] = Array(repeating: 7, count: 8)
+    @Published var delayTempo = 9
+    @Published var delayAuxTempo = 9
+    /// Normalised 0…1 → Vital −5…2
+    @Published var flangerFrequency: Float = 1.0
+    @Published var phaserFrequency: Float = 2.0 / 7.0
+    @Published var distortionFilterOrder = 0
+    /// Normalised 0…1 → 8…136
+    @Published var distortionFilterCutoff: Float = 0.5625
+    @Published var distortionFilterResonance: Float = 0.5
+    /// Normalised 0…1 → 0…2
+    @Published var distortionFilterBlend: Float = 0
+    /// 0 = 1×, 1 = 2×, 2 = 4×, 3 = 8×
+    @Published var oversampling = 1
 
-    private func modName(_ suffix: String) -> String { "osc_\(oscNumber)_\(suffix)" }
+    // MARK: Voice / Master
+    @Published var legato = false
+    @Published var glide: Float = 0
+    @Published var polyphony = 16
+    @Published var pitchBendRange: Float = 2
+    @Published var masterVolume: Float = 0.8601
+    @Published var currentPatch = "Init"
+    @Published var modConnections: [ModConnection] = []
+    /// Tap-to-Assign: source waiting for the user to touch a knob.
+    @Published var armedModSource: String? = nil
 
-    // 1. Level + Pan + Destination (title moved to vertical strip)
-    private var colPower: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("LEVEL / PAN")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
+    init(au: VitalAUAudioUnit) {
+        self.au = au
+        loadFromAU()
+    }
 
-            VStack(spacing: 4) {
-                VitalKnob(label: "LEVEL", value: $level, size: knobSize, color: VitalColors.accent, modDestination: modName("level"),
-                          showsValue: true, compactValue: true)
-                VitalKnob(label: "PAN", value: $pan, size: knobSize, color: VitalColors.accent, modDestination: modName("pan"),
-                          minValue: -100, maxValue: 100, showsValue: true, compactValue: true)
-            }
-            .padding(.top, 6)
+    // MARK: Tree / engine helpers
 
-            Spacer(minLength: 4)
+    func set(_ addr: AUParameterAddress, _ value: Float) {
+        au.parameterTree?.parameter(withAddress: addr)?.setValue(value, originator: nil)
+    }
 
-            HStack(spacing: 1) {
-                ForEach(Array(destNames.enumerated()), id: \.offset) { idx, label in
-                    Button { destination = idx } label: {
-                        Text(label)
-                            .font(.system(size: 6, weight: .bold))
-                            .foregroundColor(destination == idx ? Color.black : VitalColors.labelText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                            .background(destination == idx ? VitalColors.accent : VitalColors.bodyHeading)
-                    }.buttonStyle(.plain)
-                }
-            }
+    func setEngineParameter(_ name: String, _ value: Float) {
+        au.setEngineParameter(name, value: value)
+    }
+
+    private func eng(_ name: String, _ value: Float) {
+        au.setEngineParameter(name, value: value)
+    }
+
+    private func tree(_ addr: AUParameterAddress) -> Float {
+        au.parameterTree?.parameter(withAddress: addr)?.value ?? 0
+    }
+
+    func refreshDisplayFrames(oscillatorIndex: Int) {
+        let frames = au.displayFrames(forOscillator: oscillatorIndex)
+        let name = au.wavetableName(forOscillator: oscillatorIndex)
+        switch oscillatorIndex {
+        case 0:
+            osc1DisplayFrames = frames
+            osc1WavetableName = name
+        case 1:
+            osc2DisplayFrames = frames
+            osc2WavetableName = name
+        case 2:
+            osc3DisplayFrames = frames
+            osc3WavetableName = name
+        default: break
         }
-        .frame(width: 68)
     }
 
-    // 2. Transpose + Tune
-    private var colPitch: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("PITCH")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
+    func refreshSampleDisplay() {
+        sampleDisplayFrames = au.sampleDisplayFrames()
+    }
 
-            VStack(spacing: 2) {
-                VitalKnobLabel("TRANS")
-                VStack(spacing: 0) {
-                    Text(semitoneText)
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    Text(octaveText.isEmpty ? " " : octaveText)
-                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                }
-                .foregroundColor(isOn ? VitalColors.accent : VitalColors.labelText)
-                .frame(width: 90)
-                .padding(.vertical, 2)
-                .background(VitalColors.widgetBg).cornerRadius(3)
-                .contentShape(Rectangle())
-                // Slide up/down: one semitone every 8 pt. A plain tap changes nothing.
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { g in
-                        if transDragStart == nil || g.translation == .zero { transDragStart = semitones }
-                        let steps = Int((-g.translation.height / 8).rounded())
-                        setSemitones((transDragStart ?? semitones) + steps)
-                    }
-                    .onEnded { _ in transDragStart = nil }
-                )
+    // MARK: Wavetable editing
 
-                HStack(spacing: 2) {
-                    transposeButton("-12", step: -12)
-                    transposeButton("-1", step: -1)
-                    transposeButton("+1", step: 1)
-                    transposeButton("+12", step: 12)
-                }
-            }
-            .padding(.top, 4)
+    func wavetableFrameCount(oscillatorIndex: Int) -> Int {
+        au.wavetableFrameCount(oscillatorIndex: oscillatorIndex)
+    }
 
-            VitalKnob(label: "TUNE", value: Binding(
-                get: { tuneValue ?? tune },
-                set: { tune = $0; onTuneChanged?($0) }
-            ), size: knobSize, color: VitalColors.accent, modDestination: modName("tune"))
-                .padding(.top, 6)
-            Spacer(minLength: 0)
+    func waveFramePosition(oscillatorIndex: Int) -> Float {
+        au.waveFramePosition(oscillatorIndex: oscillatorIndex)
+    }
+
+    func setWaveFramePosition(oscillatorIndex: Int, normalized: Float) {
+        let v = max(0, min(1, normalized))
+        switch oscillatorIndex {
+        case 0: setOsc1WaveFrame(v)
+        case 1: setOsc2WaveFrame(v)
+        case 2: setOsc3WaveFrame(v)
+        default: break
         }
-        .frame(width: 100)
     }
 
-    private func transposeButton(_ title: String, step: Int) -> some View {
-        Button { setSemitones(semitones + step) } label: {
-            Text(title)
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundColor(VitalColors.bodyText)
-                .frame(width: 22, height: 22)
-                .background(VitalColors.bodyHeading)
-                .cornerRadius(2)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // 3. Wavetable — width matches SMP waveform viewer (~220)
-    private var colWave: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Button { waveform = max(0, waveform - 1) } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(VitalColors.labelText)
-                        .frame(width: 24, height: 22)
-                }.buttonStyle(.plain)
-                Spacer(minLength: 2)
-                Text(wavetableName.isEmpty ? waveNames[min(waveform, waveNames.count - 1)] : wavetableName)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(VitalColors.bodyText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .truncationMode(.middle)
-                Spacer(minLength: 2)
-                Button { waveform = min(waveNames.count - 1, waveform + 1) } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(VitalColors.labelText)
-                        .frame(width: 24, height: 22)
-                }.buttonStyle(.plain)
-                if onEditWavetable != nil {
-                    Button { onEditWavetable?() } label: {
-                        Text("EDIT")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(VitalColors.accent)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(VitalColors.widgetBg)
-                            .cornerRadius(2)
-                    }.buttonStyle(.plain)
-                }
-                if onWavetableLoaded != nil {
-                    Button { showWavetablePicker = true } label: {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 9))
-                            .foregroundColor(VitalColors.accent.opacity(0.8))
-                            .frame(width: 22, height: 22)
-                    }.buttonStyle(.plain)
-                }
-            }
-            .background(VitalColors.bodyHeading)
-
-            HStack(spacing: 4) {
-                Group {
-                    if displayFrames.isEmpty {
-                        WavetableView(waveShape: waveform,
-                                      color: isOn ? VitalColors.accent : VitalColors.accentDim)
-                    } else {
-                        Wavetable3DView(frames: displayFrames,
-                                        color: isOn ? VitalColors.accent : VitalColors.accentDim)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .opacity(isOn ? 1 : 0.4)
-
-                VitalKnob(label: "WT POS", value: $waveFrame, size: 26, color: VitalColors.modTeal, modDestination: modName("wave_frame"))
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 4)
-            .frame(maxHeight: .infinity)
-        }
-        .frame(width: 260)
-    }
-
-    // 4. Unison — larger DETUNE knob like desktop
-    private var colUnison: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("UNISON")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
-
-            HStack(spacing: 3) {
-                Button { unisonVoices = max(1, unisonVoices - 1) } label: {
-                    Text("−").font(.system(size: 12)).foregroundColor(VitalColors.labelText)
-                        .frame(width: 20, height: 20).background(VitalColors.bodyHeading).cornerRadius(2)
-                }.buttonStyle(.plain)
-                Text("\(unisonVoices)v")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(VitalColors.bodyText).frame(width: 28)
-                Button { unisonVoices = min(16, unisonVoices + 1) } label: {
-                    Text("+").font(.system(size: 12)).foregroundColor(VitalColors.labelText)
-                        .frame(width: 20, height: 20).background(VitalColors.bodyHeading).cornerRadius(2)
-                }.buttonStyle(.plain)
-            }
-            .padding(.top, 8)
-
-            HStack(alignment: .bottom, spacing: 14) {
-                VStack(spacing: 1) {
-                    VitalKnob(label: "DETUNE", value: $unisonDetune, size: 42, color: VitalColors.accent,
-                              modDestination: modName("unison_detune"))
-                    unisonPercent(unisonDetune)
-                }
-                if let unisonBlend {
-                    VStack(spacing: 1) {
-                        VitalKnob(label: "BLEND", value: unisonBlend, size: 30, color: VitalColors.accent,
-                                  modDestination: modName("unison_blend"))
-                        unisonPercent(unisonBlend.wrappedValue)
-                    }
-                }
-            }
-            .padding(.top, 6)
-            Spacer(minLength: 0)
-        }
-        .frame(width: unisonBlend == nil ? 88 : 118)
-    }
-
-    private func unisonPercent(_ v: Float) -> some View {
-        Text(percentLabel(v))
-            .font(.system(size: 8, weight: .bold, design: .monospaced))
-            .foregroundColor(VitalColors.accent)
-            .fixedSize()
-    }
-
-    // 5. Phase — larger knob like desktop
-    private var colPhase: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("PHASE")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
-            VitalKnob(label: "PHASE", value: $phase, size: 48, color: VitalColors.accent, modDestination: modName("phase"))
-                .padding(.top, 14)
-            Spacer(minLength: 0)
-            if let directOut {
-                Button { directOut.wrappedValue.toggle() } label: {
-                    Text("DIRECT OUT")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(directOut.wrappedValue ? .black : VitalColors.labelText)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(directOut.wrappedValue ? VitalColors.accent : VitalColors.widgetBg)
-                        .cornerRadius(3)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 5).padding(.bottom, 6)
-            }
-        }
-        .frame(width: 78)
-    }
-
-    // 6. Spectral morph
-    private var colSpectral: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("SPECTRAL")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
-
-            typeBrowser(names: spectralMorphNames, selected: $spectralMorphType, color: VitalColors.modTeal)
-                .padding(.top, 4)
-            VitalKnob(label: "AMT", value: $spectralMorphAmount, size: knobSize, color: VitalColors.modTeal, modDestination: modName("spectral_morph_amount"))
-                .padding(.top, 4)
-            Spacer(minLength: 0)
-        }
-        .frame(width: 88)
-    }
-
-    // 7. Distortion
-    private var colDistortion: some View {
-        VStack(spacing: 0) {
-            VitalKnobLabel("DISTORT")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(VitalColors.bodyHeading)
-
-            typeBrowser(names: distortionNames, selected: $distortionType, color: VitalColors.warmOrange)
-                .padding(.top, 4)
-            VitalKnob(label: "AMT", value: $distortionAmount, size: knobSize, color: VitalColors.warmOrange, modDestination: modName("distortion_amount"),
-                      valueText: percentLabel(distortionAmount))
-                .padding(.top, 4)
-            Text(percentLabel(distortionAmount))
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundColor(VitalColors.warmOrange)
-            Spacer(minLength: 0)
-        }
-        .frame(width: 88)
-    }
-
-    private func typeBrowser(names: [String], selected: Binding<Int>, color: Color) -> some View {
-        HStack(spacing: 0) {
-            Button { selected.wrappedValue = max(0, selected.wrappedValue - 1) } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(VitalColors.labelText)
-                    .frame(width: 16, height: 28)
-            }.buttonStyle(.plain)
-            Text(names[min(selected.wrappedValue, names.count - 1)])
-                .font(.system(size: 8, weight: .bold))
-                .foregroundColor(color)
-                .frame(maxWidth: .infinity)
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-            Button { selected.wrappedValue = min(names.count - 1, selected.wrappedValue + 1) } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(VitalColors.labelText)
-                    .frame(width: 16, height: 28)
-            }.buttonStyle(.plain)
-        }
-        .background(VitalColors.widgetBg)
-        .cornerRadius(3)
-        .padding(.horizontal, 4)
-    }
-}
-
-/// Accepts Files.app / Finder drops and proposes `.copy` so iOS shows a green + instead of 🚫.
-private struct WavetableDropDelegate: DropDelegate {
-    @Binding var isTargeted: Bool
-    let onLoad: (URL) -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        // Accept the drag session; extension filtering happens on load.
-        // Files.app often omits public.file-url from the advertised types.
-        // Mod-source drags (plain text) belong to the knobs, not the wavetable loader.
-        !info.hasItemsConforming(to: [UTType.utf8PlainText])
-    }
-
-    func dropEntered(info: DropInfo) {
-        isTargeted = true
-    }
-
-    func dropExited(info: DropInfo) {
-        isTargeted = false
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .copy)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        isTargeted = false
-        let providers = info.itemProviders(for: OscillatorSection.dropTypes)
-        return Self.load(from: providers, onLoad: onLoad)
+    func getWavetableFrame(oscillatorIndex: Int, frame: Int) -> [Float] {
+        au.getWavetableFrame(oscillatorIndex: oscillatorIndex, frame: frame)
     }
 
     @discardableResult
-    static func load(from providers: [NSItemProvider], onLoad: @escaping (URL) -> Void) -> Bool {
-        guard let provider = providers.first else { return false }
-
-        // Preferred: concrete file URL object (Files / Finder).
-        if provider.canLoadObject(ofClass: URL.self) {
-            _ = provider.loadObject(ofClass: URL.self) { object, _ in
-                guard let url = object as? URL else { return }
-                Self.persistAndDeliver(url: url, suggestedName: provider.suggestedName, onLoad: onLoad)
-            }
-            return true
-        }
-
-        // Try typed file representations in priority order.
-        let typeIds = [
-            UTType.fileURL.identifier,
-            UTType.wav.identifier,
-            UTType.aiff.identifier,
-            UTType.audio.identifier,
-            UTType.json.identifier,
-            UTType.data.identifier,
-            UTType.item.identifier
-        ]
-        if let typeId = typeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) {
-            if typeId == UTType.fileURL.identifier {
-                provider.loadItem(forTypeIdentifier: typeId, options: nil) { item, _ in
-                    let url: URL?
-                    if let u = item as? URL {
-                        url = u
-                    } else if let data = item as? Data {
-                        url = URL(dataRepresentation: data, relativeTo: nil)
-                    } else {
-                        url = nil
-                    }
-                    guard let url else { return }
-                    Self.persistAndDeliver(url: url, suggestedName: provider.suggestedName, onLoad: onLoad)
-                }
-            } else {
-                provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
-                    guard let url else { return }
-                    Self.persistAndDeliver(url: url, suggestedName: provider.suggestedName, onLoad: onLoad)
-                }
-            }
-            return true
-        }
-        return false
+    func setWavetableFrame(_ samples: [Float], oscillatorIndex: Int, frame: Int) -> Bool {
+        au.setWavetableFrame(samples, oscillatorIndex: oscillatorIndex, frame: frame)
     }
 
-    private static func persistAndDeliver(url: URL, suggestedName: String?, onLoad: @escaping (URL) -> Void) {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    @discardableResult
+    func fillWavetableFrame(shape: Int, oscillatorIndex: Int, frame: Int) -> Bool {
+        au.fillWavetableFrame(shape: shape, oscillatorIndex: oscillatorIndex, frame: frame)
+    }
 
-        var ext = url.pathExtension.lowercased()
-        if ext.isEmpty, let name = suggestedName {
-            ext = (name as NSString).pathExtension.lowercased()
+    @discardableResult
+    func commitWavetable(oscillatorIndex: Int) -> Bool {
+        let ok = au.commitWavetable(oscillatorIndex: oscillatorIndex)
+        if ok { refreshDisplayFrames(oscillatorIndex: oscillatorIndex) }
+        return ok
+    }
+
+    @discardableResult
+    func expandWavetable(toFrames count: Int, oscillatorIndex: Int, interpolate: Bool = true) -> Bool {
+        let ok = au.expandWavetable(toFrames: count, oscillatorIndex: oscillatorIndex, interpolate: interpolate)
+        if ok { refreshDisplayFrames(oscillatorIndex: oscillatorIndex) }
+        return ok
+    }
+
+    func getWavetableAmplitudes(oscillatorIndex: Int, frame: Int, harmonicCount: Int = 64) -> [Float] {
+        au.getWavetableAmplitudes(oscillatorIndex: oscillatorIndex, frame: frame, harmonicCount: harmonicCount)
+    }
+
+    func getWavetablePhases(oscillatorIndex: Int, frame: Int, harmonicCount: Int = 64) -> [Float] {
+        au.getWavetablePhases(oscillatorIndex: oscillatorIndex, frame: frame, harmonicCount: harmonicCount)
+    }
+
+    @discardableResult
+    func setWavetableSpectrum(amplitudes: [Float], phases: [Float]?, oscillatorIndex: Int, frame: Int) -> Bool {
+        au.setWavetableSpectrum(amplitudes: amplitudes, phases: phases,
+                                oscillatorIndex: oscillatorIndex, frame: frame)
+    }
+
+    typealias LfoPoint = VitalAUAudioUnit.LfoPoint
+
+    func lfoPoints(index: Int) -> [LfoPoint] { au.lfoPoints(index: index) }
+    func lfoDisplayBuffer(index: Int) -> [Float] { au.lfoDisplayBuffer(index: index) }
+
+    @discardableResult
+    func setLfoPoint(index: Int, pointIndex: Int, x: Float, y: Float) -> Bool {
+        au.setLfoPoint(index: index, pointIndex: pointIndex, x: x, y: y)
+    }
+
+    @discardableResult
+    func addLfoPoint(index: Int, after: Int, x: Float, y: Float) -> Bool {
+        au.addLfoPoint(index: index, after: after, x: x, y: y)
+    }
+
+    @discardableResult
+    func removeLfoPoint(index: Int, pointIndex: Int) -> Bool {
+        au.removeLfoPoint(index: index, pointIndex: pointIndex)
+    }
+
+    @discardableResult
+    func initLfoShape(index: Int, shape: Int) -> Bool {
+        au.initLfoShape(index: index, shape: shape)
+    }
+
+    func lfoPowers(index: Int) -> [Float] { au.lfoPowers(index: index) }
+
+    @discardableResult
+    func setLfoPower(index: Int, pointIndex: Int, value: Float) -> Bool {
+        au.setLfoPower(index: index, pointIndex: pointIndex, value: value)
+    }
+
+    func lfoSmooth(index: Int) -> Bool { au.lfoSmooth(index: index) }
+
+    @discardableResult
+    func setLfoSmooth(index: Int, enabled: Bool) -> Bool {
+        au.setLfoSmooth(index: index, enabled: enabled)
+    }
+
+    @discardableResult
+    func flipLfoHorizontal(index: Int) -> Bool { au.flipLfoHorizontal(index: index) }
+
+    @discardableResult
+    func flipLfoVertical(index: Int) -> Bool { au.flipLfoVertical(index: index) }
+
+    @discardableResult
+    func normalizeWavetableFrame(oscillatorIndex: Int, frame: Int, removeDC: Bool = true) -> Bool {
+        au.normalizeWavetableFrame(oscillatorIndex: oscillatorIndex, frame: frame, removeDC: removeDC)
+    }
+
+    func lfoStateJSON(index: Int) -> Data? { au.lfoStateJSON(index: index) }
+
+    @discardableResult
+    func setLfoStateJSON(index: Int, data: Data) -> Bool {
+        au.setLfoStateJSON(index: index, data: data)
+    }
+
+    @discardableResult
+    func interpolateWavetableFrames(from: Int, to: Int, spectral: Bool, oscillatorIndex: Int) -> Bool {
+        au.interpolateWavetableFrames(from: from, to: to, spectral: spectral, oscillatorIndex: oscillatorIndex)
+    }
+
+    @discardableResult
+    func copyWavetableFrame(from: Int, to: Int, oscillatorIndex: Int) -> Bool {
+        au.copyWavetableFrame(from: from, to: to, oscillatorIndex: oscillatorIndex)
+    }
+
+    private func loadFromAU() {
+        osc1On = tree(0) > 0.5; osc1Level = tree(1); osc1Pan = tree(2)
+        osc1Transpose = tree(3); osc1WaveForm = Int(tree(4).rounded()); osc1WaveFrame = tree(33)
+        osc2On = tree(5) > 0.5; osc2Level = tree(6); osc2Pan = tree(7)
+        osc2Transpose = tree(8); osc2WaveForm = Int(tree(9).rounded()); osc2WaveFrame = tree(34)
+        osc3On = tree(10) > 0.5; osc3Level = tree(11); osc3Pan = tree(12)
+        osc3Transpose = tree(13); osc3WaveForm = Int(tree(14).rounded()); osc3WaveFrame = tree(35)
+
+        filterCutoff = tree(15); filterResonance = tree(16)
+        filterDrive = tree(17); filterModel = Int(tree(18).rounded())
+        filter2Cutoff = tree(36); filter2Resonance = tree(37)
+        filter2Drive = tree(38); filter2Model = Int(tree(39).rounded())
+        osc1FilterRoute = Int(tree(40).rounded()); osc1Destination = osc1FilterRoute
+        osc2FilterRoute = Int(tree(41).rounded()); osc2Destination = osc2FilterRoute
+        osc3FilterRoute = Int(tree(42).rounded()); osc3Destination = osc3FilterRoute
+
+        env1Attack = tree(19); env1Decay = tree(20); env1Sustain = tree(21); env1Release = tree(22)
+        env2Attack = tree(23); env2Decay = tree(24); env2Sustain = tree(25); env2Release = tree(26)
+
+        lfo1Rate = tree(27); lfoRates[0] = lfo1Rate
+        lfo1Amount = tree(43); lfoAmounts[0] = lfo1Amount
+        lfo1Target = Int(tree(44).rounded()); lfoTargets[0] = lfo1Target
+        for i in 1..<8 { lfoRates[i] = tree(AUParameterAddress(50 + i)) } // 51…57
+
+        reverbMix = tree(28); delayMix = tree(29); chorusMix = tree(30); distortionMix = tree(31)
+        reverbOn = reverbMix > 0.01; delayOn = delayMix > 0.01
+        chorusOn = chorusMix > 0.01; distortionOn = distortionMix > 0.01
+        masterVolume = tree(32)
+        legato = tree(45) > 0.5; glide = tree(46)
+
+        for i in 0..<4 { macro[i] = tree(AUParameterAddress(47 + i)) }
+        osc1UnisonVoices = Int(tree(58).rounded()); osc2UnisonVoices = Int(tree(59).rounded())
+        osc3UnisonVoices = Int(tree(60).rounded())
+        osc1UnisonDetune = tree(61); osc2UnisonDetune = tree(62); osc3UnisonDetune = tree(63)
+        osc1Phase = tree(64); osc2Phase = tree(65); osc3Phase = tree(66)
+        sampleOn = tree(67) > 0.5; sampleLevel = tree(68)
+        filter1Blend = tree(69); filter2Blend = tree(70)
+        // Must run before refreshModulations(): FM mode decides how matrix amounts are shown.
+        loadOverflowFromEngine()
+        restoreFilterSlopes()
+        refreshModulations()
+        refreshSampleDisplay()
+    }
+
+
+    /// True once the host has allocated render resources (the DSP wrapper exists).
+    private var engineIsReady: Bool { !au.modulationSourceNames().isEmpty }
+
+    /// Reads back every parameter that is not in the AUParameterTree, so the editor
+    /// shows the real engine values after reopening the window or loading a .vital.
+    private func loadOverflowFromEngine() {
+        guard engineIsReady else { return }
+        func g(_ name: String) -> Float { au.getEngineParameter(name) }
+        func i(_ name: String) -> Int { Int(g(name).rounded()) }
+        func b(_ name: String) -> Bool { g(name) > 0.5 }
+        func unit(_ v: Float) -> Float { min(1, max(0, v)) }
+
+        // Oscillators
+        osc1SpectralMorphType = i("osc_1_spectral_morph_type")
+        osc2SpectralMorphType = i("osc_2_spectral_morph_type")
+        osc3SpectralMorphType = i("osc_3_spectral_morph_type")
+        osc1SpectralMorphAmount = g("osc_1_spectral_morph_amount")
+        osc2SpectralMorphAmount = g("osc_2_spectral_morph_amount")
+        osc3SpectralMorphAmount = g("osc_3_spectral_morph_amount")
+        // Type first, then amount (the FM curve depends on the type).
+        osc1DistortionType = i("osc_1_distortion_type")
+        osc2DistortionType = i("osc_2_distortion_type")
+        osc3DistortionType = i("osc_3_distortion_type")
+        osc1DistortionAmount = unit(uiDistortionValue(g("osc_1_distortion_amount"), osc: 1))
+        osc2DistortionAmount = unit(uiDistortionValue(g("osc_2_distortion_amount"), osc: 2))
+        osc3DistortionAmount = unit(uiDistortionValue(g("osc_3_distortion_amount"), osc: 3))
+        osc1DetunePower = unit((g("osc_1_detune_power") + 5) / 10)
+        osc2DetunePower = unit((g("osc_2_detune_power") + 5) / 10)
+        osc3DetunePower = unit((g("osc_3_detune_power") + 5) / 10)
+        osc1RandomPhase = g("osc_1_random_phase")
+        osc2RandomPhase = g("osc_2_random_phase")
+        osc3RandomPhase = g("osc_3_random_phase")
+        osc1Destination = i("osc_1_destination")
+        osc2Destination = i("osc_2_destination")
+        osc3Destination = i("osc_3_destination")
+        for n in 0..<3 {
+            let p = "osc_\(n + 1)_"
+            oscTune[n] = unit((g(p + "tune") + 1) / 2)
+            oscUnisonBlend[n] = unit(g(p + "unison_blend"))
+            oscStereoSpread[n] = unit(g(p + "stereo_spread"))
+            oscDetuneRange[n] = min(48, max(0, g(p + "detune_range")))
+            oscStackStyle[n] = min(max(i(p + "stack_style"), 0), Self.stackStyleNames.count - 1)
         }
-        if !ext.isEmpty && !OscillatorSection.wavetableExtensions.contains(ext) {
+
+        // Sample
+        samplePan = unit((g("sample_pan") + 1) / 2)
+        sampleTranspose = g("sample_transpose")
+        sampleLoop = b("sample_loop")
+        sampleBounce = b("sample_bounce")
+        sampleKeytrack = b("sample_keytrack")
+
+        // Filters
+        filter1On = b("filter_1_on")
+        filter2On = b("filter_2_on")
+        filter1Style = i("filter_1_style")
+        filter2Style = i("filter_2_style")
+        filter1Keytrack = unit((g("filter_1_keytrack") + 1) / 2)
+        filter2Keytrack = unit((g("filter_2_keytrack") + 1) / 2)
+        sampleDestination = min(max(i("sample_destination"), 0), Self.directOutDestination)
+        filter2FromFilter1 = b("filter_2_filter_input")
+
+        // Envelopes
+        env1Hold = g("env_1_hold"); env2Hold = g("env_2_hold")
+        env3Attack = g("env_3_attack"); env3Hold = g("env_3_hold"); env3Decay = g("env_3_decay")
+        env3Sustain = g("env_3_sustain"); env3Release = g("env_3_release")
+        env4Attack = g("env_4_attack"); env4Hold = g("env_4_hold"); env4Decay = g("env_4_decay")
+        env4Sustain = g("env_4_sustain"); env4Release = g("env_4_release")
+        env5Attack = g("env_5_attack"); env5Hold = g("env_5_hold"); env5Decay = g("env_5_decay")
+        env5Sustain = g("env_5_sustain"); env5Release = g("env_5_release")
+        env6Attack = g("env_6_attack"); env6Hold = g("env_6_hold"); env6Decay = g("env_6_decay")
+        env6Sustain = g("env_6_sustain"); env6Release = g("env_6_release")
+        for n in 0..<6 {
+            envDecayPower[n] = min(6, max(-6, g("env_\(n + 1)_decay_power")))
+        }
+
+        // LFO / Random
+        for n in 0..<8 {
+            lfoPhases[n] = g("lfo_\(n + 1)_phase")
+            lfoSyncs[n] = i("lfo_\(n + 1)_sync")
+            lfoSyncTypes[n] = i("lfo_\(n + 1)_sync_type")
+            lfoTempos[n] = min(max(i("lfo_\(n + 1)_tempo"), 0), Self.tempoNames.count - 1)
+        }
+        for n in 0..<4 {
+            randomStyle[n] = i("random_\(n + 1)_style")
+            randomRate[n] = unit((g("random_\(n + 1)_frequency") + 7) / 16)
+        }
+
+        // Effects
+        chorusOn = b("chorus_on")
+        chorusFeedback = unit((g("chorus_feedback") + 0.95) / 1.9)
+        chorusModDepth = g("chorus_mod_depth")
+        chorusFrequency = unit((g("chorus_frequency") + 6) / 9)
+        compressorOn = b("compressor_on")
+        compressorBands = min(max(i("compressor_enabled_bands"), 0), 3)
+        compressorMix = g("compressor_mix")
+        compressorAttack = g("compressor_attack")
+        compressorRelease = g("compressor_release")
+        delayOn = b("delay_on")
+        delayFeedback = unit((g("delay_feedback") + 1) / 2)
+        delayFrequency = unit((g("delay_frequency") + 2) / 11)
+        delayTempo = min(max(i("delay_tempo"), 0), Self.tempoNames.count - 1)
+        delayAuxTempo = min(max(i("delay_aux_tempo"), 0), Self.tempoNames.count - 1)
+        distortionOn = b("distortion_on")
+        distortionDrive = unit((g("distortion_drive") + 30) / 60)
+        distortionType = i("distortion_type")
+        distortionFilterOrder = min(max(i("distortion_filter_order"), 0), 2)
+        distortionFilterCutoff = unit((g("distortion_filter_cutoff") - 8) / 128)
+        distortionFilterResonance = unit(g("distortion_filter_resonance"))
+        distortionFilterBlend = unit(g("distortion_filter_blend") / 2)
+        equalizerOn = b("eq_on")
+        equalizerLowGain = g("eq_low_gain")
+        equalizerMidGain = g("eq_band_gain")
+        equalizerHighGain = g("eq_high_gain")
+        filterFxOn = b("filter_fx_on")
+        filterFxCutoff = g("filter_fx_cutoff")
+        filterFxResonance = g("filter_fx_resonance")
+        flangerOn = b("flanger_on")
+        flangerDryWet = g("flanger_dry_wet")
+        flangerFeedback = unit((g("flanger_feedback") + 1) / 2)
+        flangerCenter = g("flanger_center")
+        flangerModDepth = g("flanger_mod_depth")
+        flangerFrequency = unit((g("flanger_frequency") + 5) / 7)
+        phaserOn = b("phaser_on")
+        phaserDryWet = g("phaser_dry_wet")
+        phaserFeedback = g("phaser_feedback")
+        phaserCenter = g("phaser_center")
+        phaserModDepth = unit(g("phaser_mod_depth") / 48)
+        phaserFrequency = unit((g("phaser_frequency") + 5) / 7)
+        reverbOn = b("reverb_on")
+        reverbSize = g("reverb_size")
+        reverbDecay = unit((g("reverb_decay_time") + 6) / 12)
+        reverbChorusAmount = g("reverb_chorus_amount")
+        loadEffectChainOrder()
+
+        // Voice
+        if !legato { polyphony = min(max(i("polyphony"), 1), 32) }
+        pitchBendRange = g("pitch_bend_range")
+        oversampling = min(max(i("oversampling"), 0), 3)
+    }
+
+    /// Called when the editor appears: the engine may not have existed at init time.
+    func syncFromEngine() {
+        loadFromAU()
+        if au.renderResourcesAllocated { for s in ["osc1", "osc2", "osc3", "sample"] { syncFilterInputs(s, destination: destination(of: s)) } }
+        for n in 0..<3 { refreshDisplayFrames(oscillatorIndex: n) }
+    }
+
+    // MARK: Serum FM curve
+
+    /// Distortion types 7, 8 and 9 are the FM modes.
+    static let fmDistortionTypes: Set<Int> = [7, 8, 9]
+    static let serumFMScale: Float = 0.62
+    /// Extra travel of matrix modulation into an AMT in FM mode (knob position is unaffected).
+    static let serumFMModGain: Float = 1.0
+
+    /// Serum curve: sign(u) * 0.62 * |u|^2.1 (u = 0.57 → first Bessel null, ~2.39 rad).
+    static func serumFMCurve(_ u: Float) -> Float {
+        let sign: Float = u > 0 ? 1 : (u < 0 ? -1 : 0)
+        let clamped = min(1, abs(u))
+        return sign * serumFMScale * powf(clamped, 2.1)
+    }
+
+    /// Exact inverse of the curve, used to place knobs and sliders from engine values.
+    static func serumFMInverse(_ e: Float) -> Float {
+        let sign: Float = e > 0 ? 1 : (e < 0 ? -1 : 0)
+        let clamped = min(abs(e), serumFMScale)
+        return sign * powf(clamped / serumFMScale, 1.0 / 2.1)
+    }
+
+    // MARK: Filter cutoff range (synced with VitalAUComponents.swift)
+
+    /// Knob 0…1 spans FilterSlope.cutoffMinNote…cutoffMaxNote (15.51318 = 20 Hz … 136),
+    /// while the engine normalises matrix amounts over its full 8…136 MIDI range (128).
+    static let cutoffEngineSpan: Float = 128
+    static let cutoffPanelSpan: Float = FilterSlope.cutoffMaxNote - FilterSlope.cutoffMinNote
+    static let cutoffModScale: Float = cutoffPanelSpan / cutoffEngineSpan
+
+    static func isFilterCutoff(_ destination: String) -> Bool {
+        destination == "filter_1_cutoff" || destination == "filter_2_cutoff"
+    }
+
+    /// MIDI note held by the view model → knob position 0…1.
+    static func cutoffKnobPosition(fromNote note: Float) -> Float {
+        min(1, max(0, (note - FilterSlope.cutoffMinNote) / cutoffPanelSpan))
+    }
+
+    /// Knob position 0…1 → MIDI note held by the view model.
+    static func cutoffNote(fromKnob v: Float) -> Float {
+        FilterSlope.cutoffMinNote + min(1, max(0, v)) * cutoffPanelSpan
+    }
+
+    private func distortionTypeFor(osc: Int) -> Int {
+        switch osc {
+        case 2: return osc2DistortionType
+        case 3: return osc3DistortionType
+        default: return osc1DistortionType
+        }
+    }
+
+    private func isFMMode(osc: Int) -> Bool {
+        Self.fmDistortionTypes.contains(distortionTypeFor(osc: osc))
+    }
+
+    private func engineDistortionValue(_ u: Float, osc: Int) -> Float {
+        isFMMode(osc: osc) ? Self.serumFMCurve(u) : u
+    }
+
+    private func uiDistortionValue(_ e: Float, osc: Int) -> Float {
+        isFMMode(osc: osc) ? Self.serumFMInverse(e) : e
+    }
+
+    /// 1…3 when the destination is an oscillator distortion amount.
+    private func distortionOsc(for destination: String) -> Int? {
+        (1...3).first { destination == "osc_\($0)_distortion_amount" }
+    }
+
+    /// Current AMT knob position (0…1) of an oscillator.
+    private func distortionAmountFor(osc: Int) -> Float {
+        switch osc {
+        case 2: return osc2DistortionAmount
+        case 3: return osc3DistortionAmount
+        default: return osc1DistortionAmount
+        }
+    }
+
+    /// Serum adds the matrix amount on top of the AMT knob position and then applies the FM
+    /// curve, so the engine receives the incremental difference:
+    /// (serumFMCurve(clamp(u + ui)) - serumFMCurve(u)) * serumFMModGain, clamped to -1…1
+    /// (same formula for ui >= 0 and ui < 0).
+    private func engineModAmount(_ ui: Float, destination: String) -> Float {
+        if Self.isFilterCutoff(destination) {
+            return max(-1, min(1, ui * Self.cutoffModScale))
+        }
+        guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return ui }
+        let u = distortionAmountFor(osc: osc)
+        let delta = Self.serumFMCurve(max(0, min(1, u + ui))) - Self.serumFMCurve(u)
+        return max(-1, min(1, delta * Self.serumFMModGain))
+    }
+
+    /// Inverse of `engineModAmount` for the current knob position `u`.
+    private func uiModAmount(_ engineValue: Float, destination: String) -> Float {
+        if Self.isFilterCutoff(destination) {
+            if engineValue == 0 { return 0 }
+            return max(-1, min(1, engineValue / Self.cutoffModScale))
+        }
+        guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return engineValue }
+        if engineValue == 0 { return 0 }
+        let u = distortionAmountFor(osc: osc)
+        let delta = engineValue / Self.serumFMModGain
+        let target = max(0, min(Self.serumFMScale, Self.serumFMCurve(u) + delta))
+        let ui = Self.serumFMInverse(target) - u
+        return abs(ui) < 0.00001 ? 0 : ui
+    }
+
+    /// Re-sends every matrix row that targets this oscillator's AMT so the incremental
+    /// delta stays exact after the knob moves.
+    private func retargetFMModulations(osc: Int) {
+        guard isFMMode(osc: osc) else { return }
+        let destination = "osc_\(osc)_distortion_amount"
+        for c in modConnections where c.destination == destination {
+            au.setModulationAmount(engineModAmount(c.amount, destination: destination),
+                                   source: c.source, destination: destination)
+        }
+    }
+
+    /// Changes the distortion type and, when FM mode is entered or left, rewrites the
+    /// knob and matrix amounts so the on-screen positions stay where they are.
+    private func applyDistortionType(osc: Int, _ v: Int) {
+        let type = min(max(v, 0), 12)
+        let wasFM = isFMMode(osc: osc)
+        let destination = "osc_\(osc)_distortion_amount"
+        let affected = modConnections.filter { $0.destination == destination }
+        switch osc {
+        case 2: osc2DistortionType = type
+        case 3: osc3DistortionType = type
+        default: osc1DistortionType = type
+        }
+        eng("osc_\(osc)_distortion_type", Float(type))
+        guard wasFM != isFMMode(osc: osc) else { return }
+        let u: Float
+        switch osc {
+        case 2: u = osc2DistortionAmount
+        case 3: u = osc3DistortionAmount
+        default: u = osc1DistortionAmount
+        }
+        eng(destination, engineDistortionValue(u, osc: osc))
+        for c in affected {
+            au.setModulationAmount(engineModAmount(c.amount, destination: destination),
+                                   source: c.source, destination: destination)
+        }
+    }
+
+    // MARK: Oscillator extras
+
+    func setOscTune(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscTune[i] = v; eng("osc_\(i + 1)_tune", v * 2 - 1)
+    }
+    func setOscUnisonBlend(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscUnisonBlend[i] = v; eng("osc_\(i + 1)_unison_blend", v)
+    }
+    func setOscStereoSpread(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscStereoSpread[i] = v; eng("osc_\(i + 1)_stereo_spread", v)
+    }
+    func setOscDetuneRange(_ i: Int, _ v: Float) {
+        guard (0..<3).contains(i) else { return }
+        oscDetuneRange[i] = min(48, max(0, v)); eng("osc_\(i + 1)_detune_range", oscDetuneRange[i])
+    }
+    func setOscStackStyle(_ i: Int, _ v: Int) {
+        guard (0..<3).contains(i) else { return }
+        oscStackStyle[i] = min(max(v, 0), Self.stackStyleNames.count - 1)
+        eng("osc_\(i + 1)_stack_style", Float(oscStackStyle[i]))
+    }
+    func setOsc3DirectOut(_ on: Bool) {
+        if on {
+            if osc3Destination != Self.directOutDestination {
+                osc3DestinationBeforeDirectOut = osc3Destination
+            }
+            setOsc3Destination(Self.directOutDestination)
+        } else {
+            setOsc3Destination(osc3DestinationBeforeDirectOut)
+        }
+    }
+
+    // MARK: Filter keytrack / tempo / extra FX
+
+    func setFilter1Keytrack(_ v: Float) { filter1Keytrack = v; eng("filter_1_keytrack", v * 2 - 1) }
+    func setFilter2Keytrack(_ v: Float) { filter2Keytrack = v; eng("filter_2_keytrack", v * 2 - 1) }
+
+    func setLfoTempo(_ index: Int, _ v: Int) {
+        guard (0..<8).contains(index) else { return }
+        lfoTempos[index] = min(max(v, 0), Self.tempoNames.count - 1)
+        eng("lfo_\(index + 1)_tempo", Float(lfoTempos[index]))
+    }
+    // Vital limits both delay tempos to 4…12.
+    func setDelayTempo(_ v: Int) {
+        delayTempo = min(max(v, 4), 12)
+        eng("delay_sync", 1); eng("delay_tempo", Float(delayTempo))
+    }
+    func setDelayAuxTempo(_ v: Int) {
+        delayAuxTempo = min(max(v, 4), 12)
+        eng("delay_aux_sync", 1); eng("delay_aux_tempo", Float(delayAuxTempo))
+    }
+    // Free-running mode so the frequency knob is audible.
+    func setFlangerFrequency(_ v: Float) {
+        flangerFrequency = v; eng("flanger_sync", 0); eng("flanger_frequency", -5 + 7 * v)
+    }
+    func setPhaserFrequency(_ v: Float) {
+        phaserFrequency = v; eng("phaser_sync", 0); eng("phaser_frequency", -5 + 7 * v)
+    }
+    func setDistortionFilterOrder(_ v: Int) {
+        distortionFilterOrder = min(max(v, 0), 2)
+        eng("distortion_filter_order", Float(distortionFilterOrder))
+    }
+    func setDistortionFilterCutoff(_ v: Float) {
+        distortionFilterCutoff = v; eng("distortion_filter_cutoff", 8 + 128 * v)
+    }
+    func setDistortionFilterResonance(_ v: Float) {
+        distortionFilterResonance = v; eng("distortion_filter_resonance", v)
+    }
+    func setDistortionFilterBlend(_ v: Float) {
+        distortionFilterBlend = v; eng("distortion_filter_blend", v * 2)
+    }
+    func setOversampling(_ v: Int) {
+        oversampling = min(max(v, 0), 3); eng("oversampling", Float(oversampling))
+    }
+
+    func setOsc1On(_ v: Bool) { osc1On = v; set(0, v ? 1 : 0) }
+    func setOsc1Level(_ v: Float) { osc1Level = v; set(1, v) }
+    func setOsc1Pan(_ v: Float) { osc1Pan = v; set(2, v) }
+    func setOsc1Transpose(_ v: Float) { osc1Transpose = v; set(3, v) }
+    func setOsc1Waveform(_ shape: Int) {
+        osc1WaveForm = shape
+        let frames: [Float] = [0, 0.25, 0.5, 0.75, 1.0]
+        let f = frames[min(max(shape, 0), frames.count - 1)]
+        osc1WaveFrame = f
+        set(4, Float(shape)); set(33, f)
+    }
+    func setOsc1WaveFrame(_ v: Float) { osc1WaveFrame = v; set(33, v) }
+    func setOsc1UnisonVoices(_ v: Int) {
+        let c = min(max(v, 1), 16); osc1UnisonVoices = c; set(58, Float(c))
+    }
+    func setOsc1UnisonDetune(_ v: Float) { osc1UnisonDetune = v; set(61, v) }
+    func setOsc1DetunePower(_ v: Float) {
+        osc1DetunePower = v; eng("osc_1_detune_power", -5 + 10 * v)
+    }
+    func setOsc1Phase(_ v: Float) { osc1Phase = v; set(64, v) }
+    func setOsc1RandomPhase(_ v: Float) {
+        osc1RandomPhase = v; eng("osc_1_random_phase", v)
+    }
+    func setOsc1SpectralMorphType(_ v: Int) {
+        osc1SpectralMorphType = min(max(v, 0), 11)
+        eng("osc_1_spectral_morph_type", Float(osc1SpectralMorphType))
+    }
+    func setOsc1SpectralMorphAmount(_ v: Float) {
+        osc1SpectralMorphAmount = v; eng("osc_1_spectral_morph_amount", v)
+    }
+    func setOsc1DistortionType(_ v: Int) { applyDistortionType(osc: 1, v) }
+    func setOsc1DistortionAmount(_ v: Float) {
+        osc1DistortionAmount = v
+        eng("osc_1_distortion_amount", engineDistortionValue(v, osc: 1))
+        retargetFMModulations(osc: 1)
+    }
+    func setOsc1Destination(_ v: Int) {
+        osc1Destination = v
+        eng("osc_1_destination", Float(v))
+        syncFilterInputs("osc1", destination: v)
+        if v <= 2 {
+            osc1FilterRoute = v
+            set(40, Float(v))
+        }
+    }
+    func setOsc1FilterRoute(_ v: Int) {
+        osc1FilterRoute = v; osc1Destination = v; set(40, Float(v))
+        syncFilterInputs("osc1", destination: v)
+    }
+
+    func setOsc2On(_ v: Bool) { osc2On = v; set(5, v ? 1 : 0) }
+    func setOsc2Level(_ v: Float) { osc2Level = v; set(6, v) }
+    func setOsc2Pan(_ v: Float) { osc2Pan = v; set(7, v) }
+    func setOsc2Transpose(_ v: Float) { osc2Transpose = v; set(8, v) }
+    func setOsc2Waveform(_ shape: Int) {
+        osc2WaveForm = shape
+        let frames: [Float] = [0, 0.25, 0.5, 0.75, 1.0]
+        let f = frames[min(max(shape, 0), frames.count - 1)]
+        osc2WaveFrame = f
+        set(9, Float(shape)); set(34, f)
+    }
+    func setOsc2WaveFrame(_ v: Float) { osc2WaveFrame = v; set(34, v) }
+    func setOsc2UnisonVoices(_ v: Int) {
+        let c = min(max(v, 1), 16); osc2UnisonVoices = c; set(59, Float(c))
+    }
+    func setOsc2UnisonDetune(_ v: Float) { osc2UnisonDetune = v; set(62, v) }
+    func setOsc2DetunePower(_ v: Float) {
+        osc2DetunePower = v; eng("osc_2_detune_power", -5 + 10 * v)
+    }
+    func setOsc2Phase(_ v: Float) { osc2Phase = v; set(65, v) }
+    func setOsc2RandomPhase(_ v: Float) {
+        osc2RandomPhase = v; eng("osc_2_random_phase", v)
+    }
+    func setOsc2SpectralMorphType(_ v: Int) {
+        osc2SpectralMorphType = min(max(v, 0), 11)
+        eng("osc_2_spectral_morph_type", Float(osc2SpectralMorphType))
+    }
+    func setOsc2SpectralMorphAmount(_ v: Float) {
+        osc2SpectralMorphAmount = v; eng("osc_2_spectral_morph_amount", v)
+    }
+    func setOsc2DistortionType(_ v: Int) { applyDistortionType(osc: 2, v) }
+    func setOsc2DistortionAmount(_ v: Float) {
+        osc2DistortionAmount = v
+        eng("osc_2_distortion_amount", engineDistortionValue(v, osc: 2))
+        retargetFMModulations(osc: 2)
+    }
+    func setOsc2Destination(_ v: Int) {
+        osc2Destination = v
+        eng("osc_2_destination", Float(v))
+        syncFilterInputs("osc2", destination: v)
+        if v <= 2 {
+            osc2FilterRoute = v
+            set(41, Float(v))
+        }
+    }
+    func setOsc2FilterRoute(_ v: Int) {
+        osc2FilterRoute = v; osc2Destination = v; set(41, Float(v))
+        syncFilterInputs("osc2", destination: v)
+    }
+
+    func setOsc3On(_ v: Bool) { osc3On = v; set(10, v ? 1 : 0) }
+    func setOsc3Level(_ v: Float) { osc3Level = v; set(11, v) }
+    func setOsc3Pan(_ v: Float) { osc3Pan = v; set(12, v) }
+    func setOsc3Transpose(_ v: Float) { osc3Transpose = v; set(13, v) }
+    func setOsc3Waveform(_ shape: Int) {
+        osc3WaveForm = shape
+        let frames: [Float] = [0, 0.25, 0.5, 0.75, 1.0]
+        let f = frames[min(max(shape, 0), frames.count - 1)]
+        osc3WaveFrame = f
+        set(14, Float(shape)); set(35, f)
+    }
+    func setOsc3WaveFrame(_ v: Float) { osc3WaveFrame = v; set(35, v) }
+    func setOsc3UnisonVoices(_ v: Int) {
+        let c = min(max(v, 1), 16); osc3UnisonVoices = c; set(60, Float(c))
+    }
+    func setOsc3UnisonDetune(_ v: Float) { osc3UnisonDetune = v; set(63, v) }
+    func setOsc3DetunePower(_ v: Float) {
+        osc3DetunePower = v; eng("osc_3_detune_power", -5 + 10 * v)
+    }
+    func setOsc3Phase(_ v: Float) { osc3Phase = v; set(66, v) }
+    func setOsc3RandomPhase(_ v: Float) {
+        osc3RandomPhase = v; eng("osc_3_random_phase", v)
+    }
+    func setOsc3SpectralMorphType(_ v: Int) {
+        osc3SpectralMorphType = min(max(v, 0), 11)
+        eng("osc_3_spectral_morph_type", Float(osc3SpectralMorphType))
+    }
+    func setOsc3SpectralMorphAmount(_ v: Float) {
+        osc3SpectralMorphAmount = v; eng("osc_3_spectral_morph_amount", v)
+    }
+    func setOsc3DistortionType(_ v: Int) { applyDistortionType(osc: 3, v) }
+    func setOsc3DistortionAmount(_ v: Float) {
+        osc3DistortionAmount = v
+        eng("osc_3_distortion_amount", engineDistortionValue(v, osc: 3))
+        retargetFMModulations(osc: 3)
+    }
+    func setOsc3Destination(_ v: Int) {
+        osc3Destination = v
+        eng("osc_3_destination", Float(v))
+        syncFilterInputs("osc3", destination: v)
+        if v <= 2 {
+            osc3FilterRoute = v
+            set(42, Float(v))
+        }
+    }
+    func setOsc3FilterRoute(_ v: Int) {
+        osc3FilterRoute = v; osc3Destination = v; set(42, Float(v))
+        syncFilterInputs("osc3", destination: v)
+    }
+
+    // MARK: Sample
+    func setSampleOn(_ v: Bool) { sampleOn = v; set(67, v ? 1 : 0) }
+    func setSampleLevel(_ v: Float) { sampleLevel = v; set(68, v) }
+    func setSamplePan(_ v: Float) { samplePan = v; eng("sample_pan", v * 2 - 1) }
+    func setSampleTranspose(_ v: Float) { sampleTranspose = v; eng("sample_transpose", v) }
+    func setSampleLoop(_ v: Bool) { sampleLoop = v; eng("sample_loop", v ? 1 : 0) }
+    func setSampleBounce(_ v: Bool) { sampleBounce = v; eng("sample_bounce", v ? 1 : 0) }
+    func setSampleKeytrack(_ v: Bool) { sampleKeytrack = v; eng("sample_keytrack", v ? 1 : 0) }
+
+    // MARK: Filters
+    func setFilter1On(_ v: Bool) { filter1On = v; au.setFilterOn(1, v) }
+    func setFilterCutoff(_ v: Float) {
+        filterCutoff = v; set(15, filter1Slope?.engineCutoff(v) ?? v)
+        rememberFilterSlopes()
+    }
+    func setFilterResonance(_ v: Float) { filterResonance = v; set(16, v) }
+    func setFilterDrive(_ v: Float) { filterDrive = v; set(17, v) }
+    func setFilterModel(_ model: Int) { filterModel = min(max(model, 0), 7); set(18, Float(filterModel)) }
+    func setFilter1Blend(_ v: Float) { filter1Blend = v; set(69, v) }
+    func setFilter1Style(_ v: Int) { filter1Style = v; eng("filter_1_style", Float(v)) }
+
+    func setFilter2On(_ v: Bool) { filter2On = v; au.setFilterOn(2, v) }
+    func setFilter2Cutoff(_ v: Float) {
+        filter2Cutoff = v; set(36, filter2Slope?.engineCutoff(v) ?? v)
+        rememberFilterSlopes()
+    }
+    func setFilter2Resonance(_ v: Float) { filter2Resonance = v; set(37, v) }
+    func setFilter2Drive(_ v: Float) { filter2Drive = v; set(38, v) }
+    func setFilter2Model(_ model: Int) { filter2Model = min(max(model, 0), 7); set(39, Float(filter2Model)) }
+    func setFilter2Blend(_ v: Float) { filter2Blend = v; set(70, v) }
+    func setFilter2Style(_ v: Int) { filter2Style = v; eng("filter_2_style", Float(v)) }
+
+    // MARK: Filter slope (Serum selector)
+
+    func setFilterSlope(_ filter: Int, _ slope: FilterSlope) {
+        if filter == 2 {
+            filter2Slope = slope
+            setFilter2Style(slope.style)
+            setFilter2Blend(slope.presetBlend)
+            setFilter2Cutoff(filter2Cutoff)   // applies or removes the Low 18 offset
+        } else {
+            filter1Slope = slope
+            setFilter1Style(slope.style)
+            setFilter1Blend(slope.presetBlend)
+            setFilterCutoff(filterCutoff)
+        }
+    }
+
+    private func rememberFilterSlopes() {
+        var memory: [Int: SlopeMemory] = [:]
+        if let s = filter1Slope { memory[1] = SlopeMemory(slope: s, cutoff: filterCutoff) }
+        if let s = filter2Slope { memory[2] = SlopeMemory(slope: s, cutoff: filter2Cutoff) }
+        Self.slopeMemory[ObjectIdentifier(au)] = memory
+    }
+
+    /// Called after the tree and the engine were read: filterCutoff holds the engine value.
+    private func restoreFilterSlopes() {
+        let memory = Self.slopeMemory[ObjectIdentifier(au)] ?? [:]
+        let ready = engineIsReady
+        func matches(_ m: SlopeMemory, style: Int, cutoff: Float) -> Bool {
+            (!ready || m.slope.style == style) && abs(m.slope.engineCutoff(m.cutoff) - cutoff) < 0.01
+        }
+        if let m = memory[1], matches(m, style: filter1Style, cutoff: filterCutoff) {
+            filter1Slope = m.slope; filter1Style = m.slope.style; filterCutoff = m.cutoff
+        } else {
+            filter1Slope = FilterSlope.inferred(fromStyle: filter1Style)
+        }
+        if let m = memory[2], matches(m, style: filter2Style, cutoff: filter2Cutoff) {
+            filter2Slope = m.slope; filter2Style = m.slope.style; filter2Cutoff = m.cutoff
+        } else {
+            filter2Slope = FilterSlope.inferred(fromStyle: filter2Style)
+        }
+    }
+
+    private func forgetFilterSlopes() {
+        Self.slopeMemory[ObjectIdentifier(au)] = nil
+        filter1Slope = .low12; filter2Slope = .low12
+    }
+
+    // MARK: Filter input routing
+
+    /// Source ids: "osc1", "osc2", "osc3", "sample".
+    private func destination(of source: String) -> Int {
+        switch source {
+        case "osc1": return osc1Destination
+        case "osc2": return osc2Destination
+        case "osc3": return osc3Destination
+        default: return sampleDestination
+        }
+    }
+
+    func isSource(_ source: String, routedTo filter: Int) -> Bool {
+        let d = destination(of: source)
+        return d == 2 || d == filter - 1
+    }
+
+    private func syncFilterInputs(_ source: String, destination d: Int) {
+        eng("filter_1_\(source)_input", d == 0 || d == 2 ? 1 : 0)
+        eng("filter_2_\(source)_input", d == 1 || d == 2 ? 1 : 0)
+    }
+
+    /// Adds or removes one filter from the source's destination, like Vital's own toggles.
+    func toggleFilterInput(_ source: String, filter: Int) {
+        var toFilter1 = isSource(source, routedTo: 1)
+        var toFilter2 = isSource(source, routedTo: 2)
+        if filter == 1 { toFilter1.toggle() } else { toFilter2.toggle() }
+        let d: Int
+        switch (toFilter1, toFilter2) {
+        case (true, true):   d = 2
+        case (true, false):  d = 0
+        case (false, true):  d = 1
+        case (false, false): d = 3   // effects
+        }
+        switch source {
+        case "osc1": setOsc1Destination(d)
+        case "osc2": setOsc2Destination(d)
+        case "osc3": setOsc3Destination(d)
+        default: setSampleDestination(d)
+        }
+    }
+
+    func setSampleDestination(_ v: Int) {
+        sampleDestination = min(max(v, 0), Self.directOutDestination)
+        eng("sample_destination", Float(sampleDestination))
+        syncFilterInputs("sample", destination: sampleDestination)
+    }
+
+    func setFilter2FromFilter1(_ on: Bool) {
+        filter2FromFilter1 = on
+        // The two serial directions are mutually exclusive (avoid a feedback loop).
+        if on { eng("filter_1_filter_input", 0) }
+        eng("filter_2_filter_input", on ? 1 : 0)
+    }
+
+    // MARK: Envelopes
+    func setEnvDecayPower(_ i: Int, _ v: Float) {
+        guard (0..<6).contains(i) else { return }
+        let clamped = min(6, max(-6, v))
+        envDecayPower[i] = clamped
+        eng("env_\(i + 1)_decay_power", clamped)
+    }
+    func setEnv1Attack(_ v: Float) { env1Attack = v; set(19, v) }
+    func setEnv1Hold(_ v: Float) { env1Hold = v; eng("env_1_hold", v) }
+    func setEnv1Decay(_ v: Float) { env1Decay = v; set(20, v) }
+    func setEnv1Sustain(_ v: Float) { env1Sustain = v; set(21, v) }
+    func setEnv1Release(_ v: Float) { env1Release = v; set(22, v) }
+
+    func setEnv2Attack(_ v: Float) { env2Attack = v; set(23, v) }
+    func setEnv2Hold(_ v: Float) { env2Hold = v; eng("env_2_hold", v) }
+    func setEnv2Decay(_ v: Float) { env2Decay = v; set(24, v) }
+    func setEnv2Sustain(_ v: Float) { env2Sustain = v; set(25, v) }
+    func setEnv2Release(_ v: Float) { env2Release = v; set(26, v) }
+
+    func setEnv3Attack(_ v: Float) { env3Attack = v; eng("env_3_attack", v) }
+    func setEnv3Hold(_ v: Float) { env3Hold = v; eng("env_3_hold", v) }
+    func setEnv3Decay(_ v: Float) { env3Decay = v; eng("env_3_decay", v) }
+    func setEnv3Sustain(_ v: Float) { env3Sustain = v; eng("env_3_sustain", v) }
+    func setEnv3Release(_ v: Float) { env3Release = v; eng("env_3_release", v) }
+
+    func setEnv4Attack(_ v: Float) { env4Attack = v; eng("env_4_attack", v) }
+    func setEnv4Hold(_ v: Float) { env4Hold = v; eng("env_4_hold", v) }
+    func setEnv4Decay(_ v: Float) { env4Decay = v; eng("env_4_decay", v) }
+    func setEnv4Sustain(_ v: Float) { env4Sustain = v; eng("env_4_sustain", v) }
+    func setEnv4Release(_ v: Float) { env4Release = v; eng("env_4_release", v) }
+
+    func setEnv5Attack(_ v: Float) { env5Attack = v; eng("env_5_attack", v) }
+    func setEnv5Hold(_ v: Float) { env5Hold = v; eng("env_5_hold", v) }
+    func setEnv5Decay(_ v: Float) { env5Decay = v; eng("env_5_decay", v) }
+    func setEnv5Sustain(_ v: Float) { env5Sustain = v; eng("env_5_sustain", v) }
+    func setEnv5Release(_ v: Float) { env5Release = v; eng("env_5_release", v) }
+
+    func setEnv6Attack(_ v: Float) { env6Attack = v; eng("env_6_attack", v) }
+    func setEnv6Hold(_ v: Float) { env6Hold = v; eng("env_6_hold", v) }
+    func setEnv6Decay(_ v: Float) { env6Decay = v; eng("env_6_decay", v) }
+    func setEnv6Sustain(_ v: Float) { env6Sustain = v; eng("env_6_sustain", v) }
+    func setEnv6Release(_ v: Float) { env6Release = v; eng("env_6_release", v) }
+
+
+    // MARK: LFO
+    private static func lfoFrequency(fromNormalized v: Float) -> Float { -7 + 16 * v }
+
+    func setLfoRate(_ index: Int, _ v: Float) {
+        guard (0..<8).contains(index) else { return }
+        lfoRates[index] = v
+        if index == 0 { lfo1Rate = v; set(27, v) }
+        else { set(AUParameterAddress(50 + index), v) } // 51…57
+    }
+    func setLfoPhase(_ index: Int, _ v: Float) {
+        guard (0..<8).contains(index) else { return }
+        lfoPhases[index] = v
+        eng("lfo_\(index + 1)_phase", v)
+    }
+    func setLfoSync(_ index: Int, _ v: Int) {
+        guard (0..<8).contains(index) else { return }
+        lfoSyncs[index] = v
+        eng("lfo_\(index + 1)_sync", Float(v))
+    }
+    func setLfoSyncType(_ index: Int, _ v: Int) {
+        guard (0..<8).contains(index) else { return }
+        lfoSyncTypes[index] = v
+        eng("lfo_\(index + 1)_sync_type", Float(v))
+    }
+    func setLfoAmount(_ index: Int, _ v: Float) {
+        guard (0..<8).contains(index) else { return }
+        lfoAmounts[index] = v
+        if index == 0 { lfo1Amount = v; set(43, v) }
+        let ti = min(lfoTargets[index], Self.lfoTargets.count - 1)
+        writeLfoRouting(source: "lfo_\(index + 1)", destination: Self.lfoTargets[ti], amount: v)
+        refreshModulations()
+    }
+    func setLfoTarget(_ index: Int, _ t: Int) {
+        guard (0..<8).contains(index) else { return }
+        let source = "lfo_\(index + 1)"
+        let oldTi = min(lfoTargets[index], Self.lfoTargets.count - 1)
+        let newTi = min(t, Self.lfoTargets.count - 1)
+        // Free the old slot only if this LFO panel was actually driving it.
+        if oldTi != newTi && lfoAmounts[index] != 0 {
+            pinnedModulations.remove(modKey(source, Self.lfoTargets[oldTi]))
+            au.disconnectModulation(source, from: Self.lfoTargets[oldTi])
+            modConnections.removeAll { $0.source == source && $0.destination == Self.lfoTargets[oldTi] }
+        }
+        lfoTargets[index] = t
+        if index == 0 { lfo1Target = t; set(44, Float(t)) }
+        writeLfoRouting(source: source, destination: Self.lfoTargets[newTi], amount: lfoAmounts[index])
+        refreshModulations()
+    }
+    /// Connects only for a non-zero amount, so idle LFOs use no modulation slot.
+    private func writeLfoRouting(source: String, destination: String, amount: Float) {
+        if amount != 0 {
+            ensureConnected(source: source, destination: destination)
+        } else if !isModulationConnected(source: source, destination: destination) {
             return
         }
-        if ext.isEmpty { ext = "wav" }
+        au.setModulationAmount(Self.isFilterCutoff(destination)
+                               ? engineModAmount(amount, destination: destination) : amount,
+                               source: source, destination: destination)
+    }
+    func setLfo1Rate(_ v: Float) { setLfoRate(0, v) }
+    func setLfo1Amount(_ v: Float) { setLfoAmount(0, v) }
+    func setLfo1Target(_ t: Int) { setLfoTarget(0, t) }
 
-        let dest = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vital-drop-\(UUID().uuidString).\(ext)")
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try? FileManager.default.removeItem(at: dest)
+    func setRandomStyle(_ index: Int, _ v: Int) {
+        guard (0..<4).contains(index) else { return }
+        randomStyle[index] = v; eng("random_\(index + 1)_style", Float(v))
+    }
+    func setRandomRate(_ index: Int, _ v: Float) {
+        guard (0..<4).contains(index) else { return }
+        randomRate[index] = v; eng("random_\(index + 1)_frequency", Self.lfoFrequency(fromNormalized: v))
+    }
+    func setMacro(_ index: Int, _ v: Float) {
+        guard (0..<4).contains(index) else { return }
+        macro[index] = v; set(AUParameterAddress(47 + index), v)
+    }
+
+    // MARK: FX
+    func setChorusOn(_ v: Bool) { chorusOn = v; eng("chorus_on", v ? 1 : 0) }
+    func setChorusMix(_ v: Float) {
+        chorusMix = v; set(30, v)
+        if v > 0.01 { chorusOn = true }
+        eng("chorus_on", (chorusOn || v > 0.01) ? 1 : 0)
+    }
+    func setChorusFeedback(_ v: Float) { chorusFeedback = v; eng("chorus_feedback", -0.95 + 1.9 * v) }
+    func setChorusModDepth(_ v: Float) { chorusModDepth = v; eng("chorus_mod_depth", v) }
+    func setChorusFrequency(_ v: Float) { chorusFrequency = v; eng("chorus_frequency", -6 + 9 * v) }
+
+    func setCompressorOn(_ v: Bool) { compressorOn = v; eng("compressor_on", v ? 1 : 0) }
+    /// Quick SINGLE / MULTIBAND (OTT) switch. Multiband turns the compressor on and applies
+    /// OTT-style band gains (dB); single band only changes compressor_enabled_bands.
+    func setCompressorMode(multibandOTT: Bool) {
+        if multibandOTT {
+            compressorBands = 0
+            eng("compressor_enabled_bands", 0)
+            eng("compressor_low_gain", 9)
+            eng("compressor_band_gain", 6)
+            eng("compressor_high_gain", 9)
+            setCompressorOn(true)
+        } else {
+            compressorBands = 3
+            eng("compressor_enabled_bands", 3)
         }
-        var persisted = (try? FileManager.default.copyItem(at: url, to: dest)) != nil
-        if !persisted, let data = try? Data(contentsOf: url) {
-            persisted = (try? data.write(to: dest)) != nil
+    }
+    func setCompressorMix(_ v: Float) { compressorMix = v; eng("compressor_mix", v) }
+    func setCompressorAttack(_ v: Float) { compressorAttack = v; eng("compressor_attack", v) }
+    func setCompressorRelease(_ v: Float) { compressorRelease = v; eng("compressor_release", v) }
+
+    func setDelayOn(_ v: Bool) { delayOn = v; eng("delay_on", v ? 1 : 0) }
+    func setDelayMix(_ v: Float) {
+        delayMix = v; set(29, v)
+        if v > 0.01 { delayOn = true }
+        eng("delay_on", (delayOn || v > 0.01) ? 1 : 0)
+    }
+    func setDelayFeedback(_ v: Float) { delayFeedback = v; eng("delay_feedback", v * 2 - 1) }
+    func setDelayFrequency(_ v: Float) { delayFrequency = v; eng("delay_frequency", -2 + 11 * v) }
+
+    func setDistortionOn(_ v: Bool) { distortionOn = v; eng("distortion_on", v ? 1 : 0) }
+    func setDistortionMix(_ v: Float) {
+        distortionMix = v; set(31, v)
+        if v > 0.01 { distortionOn = true }
+        eng("distortion_on", (distortionOn || v > 0.01) ? 1 : 0)
+    }
+    func setDistortionDrive(_ v: Float) { distortionDrive = v; eng("distortion_drive", -30 + 60 * v) }
+    func setDistortionType(_ v: Int) { distortionType = v; eng("distortion_type", Float(v)) }
+
+    func setEqualizerOn(_ v: Bool) {
+        equalizerOn = v; eng("eq_on", v ? 1 : 0); eng("equalizer_on", v ? 1 : 0)
+    }
+    func setEqualizerLowGain(_ v: Float) { equalizerLowGain = v; eng("eq_low_gain", v) }
+    func setEqualizerMidGain(_ v: Float) { equalizerMidGain = v; eng("eq_band_gain", v) }
+    func setEqualizerHighGain(_ v: Float) { equalizerHighGain = v; eng("eq_high_gain", v) }
+
+    func setFilterFxOn(_ v: Bool) { filterFxOn = v; eng("filter_fx_on", v ? 1 : 0) }
+    func setFilterFxCutoff(_ v: Float) { filterFxCutoff = v; eng("filter_fx_cutoff", v) }
+    func setFilterFxResonance(_ v: Float) { filterFxResonance = v; eng("filter_fx_resonance", v) }
+
+    func setFlangerOn(_ v: Bool) { flangerOn = v; eng("flanger_on", v ? 1 : 0) }
+    func setFlangerDryWet(_ v: Float) {
+        flangerDryWet = v; eng("flanger_dry_wet", v)
+        if v > 0.01 { flangerOn = true }
+        eng("flanger_on", (flangerOn || v > 0.01) ? 1 : 0)
+    }
+    func setFlangerFeedback(_ v: Float) { flangerFeedback = v; eng("flanger_feedback", v * 2 - 1) }
+    func setFlangerCenter(_ v: Float) { flangerCenter = v; eng("flanger_center", v) }
+    func setFlangerModDepth(_ v: Float) { flangerModDepth = v; eng("flanger_mod_depth", v) }
+
+    func setPhaserOn(_ v: Bool) { phaserOn = v; eng("phaser_on", v ? 1 : 0) }
+    func setPhaserDryWet(_ v: Float) {
+        phaserDryWet = v; eng("phaser_dry_wet", v)
+        if v > 0.01 { phaserOn = true }
+        eng("phaser_on", (phaserOn || v > 0.01) ? 1 : 0)
+    }
+    func setPhaserFeedback(_ v: Float) { phaserFeedback = v; eng("phaser_feedback", v) }
+    func setPhaserCenter(_ v: Float) { phaserCenter = v; eng("phaser_center", v) }
+    func setPhaserModDepth(_ v: Float) { phaserModDepth = v; eng("phaser_mod_depth", v * 48) }
+
+    func setReverbOn(_ v: Bool) { reverbOn = v; eng("reverb_on", v ? 1 : 0) }
+    func setReverbMix(_ v: Float) {
+        reverbMix = v; set(28, v)
+        if v > 0.01 { reverbOn = true }
+        eng("reverb_on", (reverbOn || v > 0.01) ? 1 : 0)
+    }
+    func setReverbSize(_ v: Float) { reverbSize = v; eng("reverb_size", v) }
+    func setReverbDecay(_ v: Float) { reverbDecay = v; eng("reverb_decay_time", -6 + 12 * v) }
+    func setReverbChorusAmount(_ v: Float) { reverbChorusAmount = v; eng("reverb_chorus_amount", v) }
+
+    func loadEffectChainOrder() {
+        let code = au.getEngineParameter("effect_chain_order")
+        effectChainOrder = Self.decodeEffectOrder(code, size: 9)
+    }
+
+    func setEffectChainOrder(_ order: [Int]) {
+        guard order.count == 9, Set(order) == Set(0..<9) else { return }
+        effectChainOrder = order
+        eng("effect_chain_order", Self.encodeEffectOrder(order))
+    }
+
+    static func encodeEffectOrder(_ order: [Int]) -> Float {
+        var code: UInt = 0
+        for i in 1..<order.count {
+            var index = 0
+            for j in 0..<i where order[i] < order[j] { index += 1 }
+            code *= UInt(i + 1)
+            code += UInt(index)
         }
-        guard persisted else { return }
-        DispatchQueue.main.async { onLoad(dest) }
+        return Float(code)
+    }
+
+    static func decodeEffectOrder(_ floatCode: Float, size: Int) -> [Int] {
+        var code = Int(floatCode)
+        var order = Array(0..<size)
+        for i in 0..<size {
+            let remaining = size - i
+            let index = remaining - 1
+            let inversions = code % remaining
+            code /= remaining
+            let placement = order[index - inversions]
+            var j = index - inversions
+            while j < index {
+                order[j] = order[j + 1]
+                j += 1
+            }
+            order[index] = placement
+        }
+        return order
+    }
+
+    // MARK: Voice
+    func setLegato(_ v: Bool) {
+        legato = v; set(45, v ? 1 : 0)
+        eng("polyphony", v ? 1 : Float(polyphony))
+    }
+    func setGlide(_ v: Float) { glide = v; set(46, v) }
+    func setPolyphony(_ v: Int) {
+        let c = min(max(v, 1), 32); polyphony = c
+        if !legato { eng("polyphony", Float(c)) }
+    }
+    func setPitchBendRange(_ v: Float) {
+        pitchBendRange = min(max(v, 0), 48); eng("pitch_bend_range", pitchBendRange)
+    }
+    func setMasterVolume(_ v: Float) { masterVolume = v; set(32, v) }
+
+    // MARK: Modulation matrix
+    @Published var modulationSources: [String] = []
+    @Published var modulationDestinations: [String] = []
+
+    /// Rows the user created or touched stay visible even when their amount is 0.
+    private var pinnedModulations: Set<String> = []
+
+    private func modKey(_ source: String, _ destination: String) -> String {
+        source + ">" + destination
+    }
+
+    private func isModulationConnected(source: String, destination: String) -> Bool {
+        au.listModulations().contains {
+            ($0["source"] as? String) == source && ($0["destination"] as? String) == destination
+        }
+    }
+
+    private func ensureConnected(source: String, destination: String) {
+        if !isModulationConnected(source: source, destination: destination) {
+            _ = au.connectModulation(source, to: destination, amount: 0)
+        }
+    }
+
+    /// Adds or updates the on-screen row without waiting for the engine.
+    private func upsertRow(source: String, destination: String, amount: Float) {
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].amount = amount
+        } else {
+            modConnections.append(ModConnection(source: source, destination: destination, amount: amount))
+        }
+    }
+
+    /// `amount` is the on-screen value; the engine receives the Serum curve in FM mode.
+    func addModulation(source: String, destination: String, amount: Float) {
+        let ui = min(1, max(-1, amount))
+        pinnedModulations.insert(modKey(source, destination))
+        upsertRow(source: source, destination: destination, amount: ui)
+        let engineValue = engineModAmount(ui, destination: destination)
+        _ = au.connectModulation(source, to: destination, amount: engineValue)
+        au.setModulationAmount(engineValue, source: source, destination: destination)
+        refreshModulations()
+    }
+    func updateModulation(source: String, destination: String, amount: Float) {
+        let ui = min(1, max(-1, amount))
+        pinnedModulations.insert(modKey(source, destination))
+        au.setModulationAmount(engineModAmount(ui, destination: destination),
+                               source: source, destination: destination)
+        if let idx = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[idx].amount = ui
+        } else { refreshModulations() }
+        // Keep the LFO panel AMT knob in step with its matrix row.
+        for n in 0..<8 where source == "lfo_\(n + 1)" {
+            let ti = min(lfoTargets[n], Self.lfoTargets.count - 1)
+            if Self.lfoTargets[ti] == destination { lfoAmounts[n] = max(0, ui) }
+        }
+    }
+
+    // MARK: Drag & drop / knob rings
+
+    func modulations(to destination: String) -> [ModConnection] {
+        modConnections.filter { $0.destination == destination }
+    }
+
+    func assignModulation(source: String, destination: String) {
+        if modConnections.contains(where: { $0.source == source && $0.destination == destination && $0.amount != 0 }) {
+            return
+        }
+        addModulation(source: source, destination: destination, amount: 0.5)
+    }
+
+    // MARK: Tap-to-Assign
+
+    func armModSource(_ source: String) { armedModSource = source }
+
+    func cancelModAssign() { armedModSource = nil }
+
+    func assignArmedModulation(to destination: String) {
+        guard let source = armedModSource else { return }
+        armedModSource = nil
+        assignModulation(source: source, destination: destination)
+    }
+
+    func setRingModulation(source: String, destination: String, amount: Float) {
+        updateModulation(source: source, destination: destination, amount: amount)
+    }
+
+    func removeRingModulation(source: String, destination: String) {
+        removeModulation(source: source, destination: destination)
+    }
+
+    func setModulationBipolar(source: String, destination: String, _ v: Bool) {
+        au.setModulationBipolar(v, source: source, destination: destination)
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].bipolar = v
+        }
+    }
+    func setModulationStereo(source: String, destination: String, _ v: Bool) {
+        au.setModulationStereo(v, source: source, destination: destination)
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].stereo = v
+        }
+    }
+    func setModulationBypass(source: String, destination: String, _ v: Bool) {
+        au.setModulationBypass(v, source: source, destination: destination)
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].bypass = v
+        }
+    }
+    func setModulationPower(source: String, destination: String, _ v: Float) {
+        au.setModulationPower(v, source: source, destination: destination)
+        if let i = modConnections.firstIndex(where: { $0.source == source && $0.destination == destination }) {
+            modConnections[i].power = v
+        }
+    }
+    func removeModulation(source: String, destination: String) {
+        au.disconnectModulation(source, from: destination)
+        pinnedModulations.remove(modKey(source, destination))
+        modConnections.removeAll { $0.source == source && $0.destination == destination }
+        // Keep the LFO panel in step when its routing is removed.
+        for n in 0..<8 where source == "lfo_\(n + 1)" {
+            let ti = min(lfoTargets[n], Self.lfoTargets.count - 1)
+            if Self.lfoTargets[ti] == destination {
+                lfoAmounts[n] = 0
+                if n == 0 { lfo1Amount = 0; set(43, 0) }
+            }
+        }
+    }
+    func refreshModulationLists() {
+        let src = au.modulationSourceNames()
+        let dst = au.modulationDestinationNames()
+        if !src.isEmpty { modulationSources = src }
+        if !dst.isEmpty { modulationDestinations = dst }
+    }
+    func refreshModulations() {
+        refreshModulationLists()
+        let all = au.listModulations().compactMap { dict -> ModConnection? in
+            guard let source = dict["source"] as? String,
+                  let destination = dict["destination"] as? String else { return nil }
+            let amount: Float
+            if let f = dict["amount"] as? Float { amount = f }
+            else if let d = dict["amount"] as? Double { amount = Float(d) }
+            else if let n = dict["amount"] as? NSNumber { amount = n.floatValue }
+            else { amount = 0 }
+            // The clamps make several on-screen values share one engine value: keep the
+            // current row's value while it still produces what the engine reports.
+            let kept = modConnections.first {
+                $0.source == source && $0.destination == destination
+                    && abs(engineModAmount($0.amount, destination: destination) - amount) < 0.00001
+            }?.amount
+            return ModConnection(
+                source: source, destination: destination,
+                amount: kept ?? uiModAmount(amount, destination: destination),
+                bipolar: (dict["bipolar"] as? NSNumber)?.boolValue ?? false,
+                stereo: (dict["stereo"] as? NSNumber)?.boolValue ?? false,
+                bypass: (dict["bypass"] as? NSNumber)?.boolValue ?? false,
+                power: (dict["power"] as? NSNumber)?.floatValue ?? 0,
+                index: (dict["index"] as? NSNumber)?.intValue ?? 0
+            )
+        }
+        // Only active rows, plus rows the user created or touched.
+        var rows = all.filter {
+            $0.amount != 0 || $0.bypass || pinnedModulations.contains(modKey($0.source, $0.destination))
+        }
+        // A row the user added is never dropped just because the engine omits it.
+        for old in modConnections
+        where pinnedModulations.contains(modKey(old.source, old.destination))
+            && !rows.contains(where: { $0.source == old.source && $0.destination == old.destination }) {
+            rows.append(old)
+        }
+        modConnections = rows
+    }
+
+    // MARK: MIDI / loading
+    func noteOn(note: Int32, velocity: Float) { au.noteOn(note: note, velocity: velocity) }
+    func noteOff(_ note: Int32) { au.noteOff(note) }
+    func allNotesOff() { au.allNotesOff() }
+    func sendPitchBend(_ v: Float) { au.sendPitchBend(v) }
+    func sendModWheel(_ v: Float) { au.sendModWheel(v) }
+
+    func loadVitalPreset(from url: URL) {
+        osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
+        sampleDisplayFrames = []
+        pinnedModulations = []
+        armedModSource = nil
+        modConnections = []
+        refreshModulations()
+        forgetFilterSlopes()
+        au.loadVitalPreset(from: url) { [weak self] name in
+            guard let self else { return }
+            self.loadFromAU()
+            self.currentPatch = name
+            self.refreshDisplayFrames(oscillatorIndex: 0)
+            self.refreshDisplayFrames(oscillatorIndex: 1)
+            self.refreshDisplayFrames(oscillatorIndex: 2)
+            self.refreshSampleDisplay()
+            self.refreshModulations()
+        }
+    }
+
+    func resetToInit() {
+        armedModSource = nil
+        pinnedModulations = []
+        modConnections = []
+        // au.resetToInit() clears the routings; match the panel state to it.
+        lfoAmounts = [0.3, 0, 0, 0, 0, 0, 0, 0]
+        lfoTargets = Array(repeating: 0, count: 8)
+        lfo1Amount = 0.3; lfo1Target = 0
+        au.resetToInit()
+        forgetFilterSlopes()
+        setFilter1Style(0); setFilter2Style(0)
+        setFilter1Blend(0); setFilter2Blend(0)
+        setFilterResonance(0.10); setFilter2Resonance(0.10)
+        eng("filter_1_mix", 1.0)
+        setSampleDestination(3); setFilter2FromFilter1(false)
+        au.setFilterOn(1, true); au.setFilterOn(2, false)
+        filter1On = true; filter2On = false
+        osc1DisplayFrames = []; osc2DisplayFrames = []; osc3DisplayFrames = []
+        osc1WavetableName = "Init"; osc2WavetableName = "Init"; osc3WavetableName = "Init"
+        sampleDisplayFrames = []
+        // Overflow defaults
+        setOsc1DetunePower(0.65); setOsc1RandomPhase(1); setOsc1SpectralMorphType(0)
+        setOsc1SpectralMorphAmount(0.5); setOsc1DistortionType(0); setOsc1DistortionAmount(0.5)
+        setOsc2DetunePower(0.65); setOsc2RandomPhase(1); setOsc2SpectralMorphType(0)
+        setOsc2SpectralMorphAmount(0.5); setOsc2DistortionType(0); setOsc2DistortionAmount(0.5)
+        setOsc3DetunePower(0.65); setOsc3RandomPhase(1); setOsc3SpectralMorphType(0)
+        setOsc3SpectralMorphAmount(0.5); setOsc3DistortionType(0); setOsc3DistortionAmount(0.5)
+        setSamplePan(0.5); setSampleTranspose(0); setSampleLoop(true)
+        setEnv1Hold(0); setEnv2Hold(0)
+        for i in 0..<6 { setEnvDecayPower(i, 0) }
+        for e in 3...6 {
+            eng("env_\(e)_attack", 0); eng("env_\(e)_hold", 0)
+            eng("env_\(e)_decay", 1); eng("env_\(e)_sustain", 1); eng("env_\(e)_release", 0.5476)
+        }
+        env3Attack = 0; env3Hold = 0; env3Decay = 1; env3Sustain = 1; env3Release = 0.5476
+        env4Attack = 0; env4Hold = 0; env4Decay = 1; env4Sustain = 1; env4Release = 0.5476
+        env5Attack = 0; env5Hold = 0; env5Decay = 1; env5Sustain = 1; env5Release = 0.5476
+        env6Attack = 0; env6Hold = 0; env6Decay = 1; env6Sustain = 1; env6Release = 0.5476
+        for i in 0..<8 {
+            setLfoPhase(i, 0); setLfoSync(i, 1); setLfoSyncType(i, 0); setLfoTarget(i, 0)
+            setLfoAmount(i, i == 0 ? 0.3 : 0)
+        }
+        for i in 0..<4 { setRandomStyle(i, 0); setRandomRate(i, 0.5) }
+        setChorusOn(false); setCompressorOn(false); setEqualizerOn(false)
+        setFilterFxOn(false); setFlangerOn(false); setPhaserOn(false)
+        setPolyphony(16); setPitchBendRange(2)
+        for i in 0..<3 {
+            setOscTune(i, 0.5); setOscUnisonBlend(i, 0.8); setOscStereoSpread(i, 1)
+            setOscDetuneRange(i, 2); setOscStackStyle(i, 0)
+        }
+        setFilter1Keytrack(0.5); setFilter2Keytrack(0.5)
+        for i in 0..<8 { setLfoTempo(i, 7) }
+        setDelayTempo(9); setDelayAuxTempo(9)
+        setFlangerFrequency(1.0); setPhaserFrequency(2.0 / 7.0)
+        eng("flanger_sync", 1); eng("phaser_sync", 1)
+        setDistortionFilterOrder(0); setDistortionFilterCutoff(0.5625)
+        setDistortionFilterResonance(0.5); setDistortionFilterBlend(0)
+        loadFromAU()
+        currentPatch = "Init"
+        refreshSampleDisplay()
+        refreshModulations()
+        for s in ["osc1", "osc2", "osc3", "sample"] { syncFilterInputs(s, destination: destination(of: s)) }
+    }
+
+    func loadWavetable(from url: URL, oscillatorIndex: Int) {
+        au.loadWavetableAsync(from: url, oscillatorIndex: oscillatorIndex) { [weak self] ok in
+            if ok { self?.refreshDisplayFrames(oscillatorIndex: oscillatorIndex) }
+        }
+    }
+
+    func capturePreset(name: String) -> VitalPreset {
+        VitalPreset(
+            name: name,
+            osc1On: osc1On, osc1Level: osc1Level, osc1Pan: osc1Pan,
+            osc1Transpose: osc1Transpose, osc1WaveForm: osc1WaveForm,
+            osc2On: osc2On, osc2Level: osc2Level, osc2Pan: osc2Pan,
+            osc2Transpose: osc2Transpose, osc2WaveForm: osc2WaveForm,
+            osc3On: osc3On, osc3Level: osc3Level, osc3Pan: osc3Pan,
+            osc3Transpose: osc3Transpose, osc3WaveForm: osc3WaveForm,
+            filterCutoff: filterCutoff, filterResonance: filterResonance,
+            filterDrive: filterDrive, filterModel: filterModel,
+            filter2On: filter2On,
+            filter2Cutoff: filter2Cutoff, filter2Resonance: filter2Resonance,
+            filter2Drive: filter2Drive, filter2Model: filter2Model,
+            osc1FilterRoute: osc1FilterRoute, osc2FilterRoute: osc2FilterRoute,
+            osc3FilterRoute: osc3FilterRoute,
+            env1Attack: env1Attack, env1Decay: env1Decay,
+            env1Sustain: env1Sustain, env1Release: env1Release,
+            env2Attack: env2Attack, env2Decay: env2Decay,
+            env2Sustain: env2Sustain, env2Release: env2Release,
+            lfo1Rate: lfo1Rate, lfo1Amount: lfo1Amount, lfo1Target: lfo1Target,
+            reverbMix: reverbMix, delayMix: delayMix,
+            chorusMix: chorusMix, distortionMix: distortionMix,
+            legato: legato, glide: glide, masterVolume: masterVolume
+        )
+    }
+
+    func applyPreset(_ p: VitalPreset) {
+        currentPatch = p.name
+        setOsc1On(p.osc1On); setOsc1Level(p.osc1Level); setOsc1Pan(p.osc1Pan)
+        setOsc1Transpose(p.osc1Transpose); setOsc1Waveform(p.osc1WaveForm)
+        setOsc2On(p.osc2On); setOsc2Level(p.osc2Level); setOsc2Pan(p.osc2Pan)
+        setOsc2Transpose(p.osc2Transpose); setOsc2Waveform(p.osc2WaveForm)
+        setOsc3On(p.osc3On); setOsc3Level(p.osc3Level); setOsc3Pan(p.osc3Pan)
+        setOsc3Transpose(p.osc3Transpose); setOsc3Waveform(p.osc3WaveForm)
+        setFilterCutoff(p.filterCutoff); setFilterResonance(p.filterResonance)
+        setFilterDrive(p.filterDrive); setFilterModel(p.filterModel)
+        setFilter2On(p.filter2On)
+        setFilter2Cutoff(p.filter2Cutoff); setFilter2Resonance(p.filter2Resonance)
+        setFilter2Drive(p.filter2Drive); setFilter2Model(p.filter2Model)
+        setOsc1FilterRoute(p.osc1FilterRoute)
+        setOsc2FilterRoute(p.osc2FilterRoute)
+        setOsc3FilterRoute(p.osc3FilterRoute)
+        setEnv1Attack(p.env1Attack); setEnv1Decay(p.env1Decay)
+        setEnv1Sustain(p.env1Sustain); setEnv1Release(p.env1Release)
+        setEnv2Attack(p.env2Attack); setEnv2Decay(p.env2Decay)
+        setEnv2Sustain(p.env2Sustain); setEnv2Release(p.env2Release)
+        setLfo1Rate(p.lfo1Rate); setLfo1Target(p.lfo1Target); setLfo1Amount(p.lfo1Amount)
+        setReverbMix(p.reverbMix); setDelayMix(p.delayMix)
+        setChorusMix(p.chorusMix); setDistortionMix(p.distortionMix)
+        setLegato(p.legato); setGlide(p.glide); setMasterVolume(p.masterVolume)
     }
 }
 
-// MARK: - Sample section
+// MARK: - AU Editor View
 
-struct SampleSection: View {
-    @ObservedObject var engine: VitalAUViewModel
+private struct IdentifiedOsc: Identifiable {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+}
+
+struct VitalAUView: View {
+    @ObservedObject var viewModel: VitalAUViewModel
+    @StateObject private var presetManager = PresetManager()
+    @State private var showPresetSheet = false
+    @State private var currentPresetIndex: Int? = nil
+    @State private var selectedTab = 0
+    @State private var keyboardHeight: CGFloat = 56
+    @GestureState private var kbDrag: CGFloat = 0
+    @State private var pitchBend: Float = 0.5
+    @State private var modWheel: Float = 0.0
+    @State private var editingOscillator: Int? = nil
+
+    private var effectiveKbHeight: CGFloat { max(40, min(110, keyboardHeight - kbDrag)) }
+    private let tabs = ["VOICE", "EFFECTS", "MATRIX", "ADVANCED"]
+
+    private var allPresets: [AUNavEntry] {
+        presetManager.presets.map { AUNavEntry.custom($0) } +
+        presetManager.importedPresets.map { AUNavEntry.imported($0) }
+    }
+
+    private func navigatePreset(by delta: Int) {
+        let all = allPresets
+        guard !all.isEmpty else { return }
+        let idx: Int
+        if let cur = currentPresetIndex {
+            idx = (cur + delta + all.count) % all.count
+        } else {
+            idx = delta > 0 ? 0 : all.count - 1
+        }
+        currentPresetIndex = idx
+        viewModel.allNotesOff()
+        switch all[idx] {
+        case .custom(let p):   viewModel.applyPreset(p)
+        case .imported(let p): viewModel.loadVitalPreset(from: p.url)
+        }
+    }
+
+    private func randomLibraryPreset() {
+        let all = allPresets
+        guard !all.isEmpty else { return }
+        let idx = Int.random(in: 0..<all.count)
+        currentPresetIndex = idx
+        viewModel.allNotesOff()
+        switch all[idx] {
+        case .custom(let p):   viewModel.applyPreset(p)
+        case .imported(let p): viewModel.loadVitalPreset(from: p.url)
+        }
+    }
 
     var body: some View {
-        sectionChrome {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                headerBar
+                mainBody(width: geo.size.width)
+                keyboardHandle
+                AUKeyboardView(
+                    onNoteOn:     { note, vel in viewModel.noteOn(note: note, velocity: vel) },
+                    onNoteOff:    { note in viewModel.noteOff(note) },
+                    onAllNotesOff:{ viewModel.allNotesOff() }
+                )
+                .frame(height: effectiveKbHeight)
+            }
+        }
+        .background(VitalColors.background.ignoresSafeArea())
+        .environment(\.auModEngine, viewModel)
+        .onAppear {
+            viewModel.syncFromEngine()
+            viewModel.refreshSampleDisplay()
+            viewModel.loadEffectChainOrder()
+        }
+        .overlay(alignment: .top) {
+            if let armed = viewModel.armedModSource {
+                AUModAssignBanner(source: armed) { viewModel.cancelModAssign() }
+                    .padding(.top, 46)
+            }
+        }
+        .sheet(isPresented: $showPresetSheet) {
+            PresetSheet(manager: presetManager, viewModel: viewModel)
+        }
+        .fullScreenCover(item: Binding(
+            get: { editingOscillator.map { IdentifiedOsc($0) } },
+            set: { editingOscillator = $0?.id }
+        )) { item in
+            AUWavetableEditorView(viewModel: viewModel, oscillatorIndex: item.id) {
+                editingOscillator = nil
+            }
+        }
+    }
+
+    // MARK: Header (44pt)
+
+    private var headerBar: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Rectangle().fill(VitalColors.accent).frame(width: 3, height: 18)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("VITAL")
+                        .font(.system(size: 16, weight: .black))
+                        .foregroundColor(.white)
+                        .shadow(color: VitalColors.accent.opacity(0.45), radius: 4)
+                    Text("AUv3 · Derbin Hamler")
+                        .font(.system(size: 7, weight: .medium))
+                        .foregroundColor(VitalColors.labelText)
+                }
+            }
+            .padding(.leading, 10)
+
+            // Tabs
             HStack(spacing: 0) {
-                VitalVerticalTitle(
-                    title: "SMP",
-                    isOn: Binding(get: { engine.sampleOn }, set: { engine.setSampleOn($0) }),
-                    color: VitalColors.accent,
-                    compact: true
-                )
-
-                // Waveform viewer (desktop SMP center)
-                SampleWaveformView(
-                    samples: engine.sampleDisplayFrames,
-                    color: VitalColors.accent,
-                    active: engine.sampleOn
-                )
-                .frame(minWidth: 160, idealWidth: 220, maxWidth: 280)
-                .frame(maxHeight: .infinity)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 6)
-
-                HStack(spacing: 14) {
-                    VitalKnob(label: "LEVEL", value: Binding(
-                        get: { engine.sampleLevel }, set: { engine.setSampleLevel($0) }
-                    ), size: 36, color: VitalColors.accent, modDestination: "sample_level", showsValue: true)
-                    VitalKnob(label: "PAN", value: Binding(
-                        get: { engine.samplePan }, set: { engine.setSamplePan($0) }
-                    ), size: 36, color: VitalColors.accent, modDestination: "sample_pan",
-                       minValue: -100, maxValue: 100, showsValue: true)
+                ForEach(Array(tabs.enumerated()), id: \.offset) { i, title in
                     Button {
-                        engine.setSampleLoop(!engine.sampleLoop)
+                        withAnimation(.easeInOut(duration: 0.15)) { selectedTab = i }
                     } label: {
-                        Text("LOOP")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(engine.sampleLoop ? Color(white: 0.92) : VitalColors.labelText)
-                            .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 2)
-                                    .fill(engine.sampleLoop ? VitalColors.accent.opacity(0.85) : Color(white: 0.11))
-                                    .overlay(RoundedRectangle(cornerRadius: 2)
-                                        .stroke(Color.white.opacity(0.08), lineWidth: 1))
+                        Text(title)
+                            .font(.system(size: 10, weight: selectedTab == i ? .bold : .medium))
+                            .tracking(0.8)
+                            .foregroundColor(selectedTab == i ? VitalColors.accent : VitalColors.labelText)
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                            .overlay(
+                                Rectangle().frame(height: 2)
+                                    .foregroundColor(selectedTab == i ? VitalColors.accent : .clear)
+                                    .shadow(color: selectedTab == i ? VitalColors.accent.opacity(0.7) : .clear, radius: 4),
+                                alignment: .bottom
                             )
                     }.buttonStyle(.plain)
-                    VStack(spacing: 3) {
-                        VitalKnobLabel("TRANS")
-                        Text("\(Int(engine.sampleTranspose.rounded()))")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(VitalColors.bodyText)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(VitalColors.widgetBg).cornerRadius(3)
-                    }
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { g in
-                            let delta = Float(-g.translation.height / 12)
-                            engine.setSampleTranspose(max(-48, min(48, engine.sampleTranspose + delta * 0.05)))
-                        }
-                    )
-                    Spacer(minLength: 0)
                 }
-                .padding(.trailing, 12)
-                .padding(.vertical, 6)
             }
-            .frame(height: 92)
+            .padding(.leading, 12)
+
+            Spacer(minLength: 4)
+
+            // Patch nav
+            HStack(spacing: 0) {
+                let has = !allPresets.isEmpty
+                Button { navigatePreset(by: -1) } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(has ? VitalColors.labelText : VitalColors.labelText.opacity(0.3))
+                        .padding(5)
+                }.buttonStyle(.plain).disabled(!has)
+
+                Text(viewModel.currentPatch)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .frame(minWidth: 70, maxWidth: 140)
+
+                Button { navigatePreset(by: 1) } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(has ? VitalColors.labelText : VitalColors.labelText.opacity(0.3))
+                        .padding(5)
+                }.buttonStyle(.plain).disabled(!has)
+
+                Button { randomLibraryPreset() } label: {
+                    Image(systemName: "dice.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(has ? VitalColors.accent : VitalColors.labelText.opacity(0.3))
+                        .padding(5)
+                }.buttonStyle(.plain).disabled(!has)
+            }
+
+            Button { showPresetSheet = true } label: {
+                let n = allPresets.count
+                Text(n > 0 ? "PRESETS \(n)" : "PRESETS")
+                    .font(.system(size: 9, weight: .bold)).tracking(0.8)
+                    .foregroundColor(VitalColors.labelText)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(VitalColors.body).cornerRadius(4)
+            }.buttonStyle(.plain).padding(.leading, 6)
+
+            Button { viewModel.resetToInit(); currentPresetIndex = nil } label: {
+                Text("INIT")
+                    .font(.system(size: 9, weight: .bold)).tracking(0.8)
+                    .foregroundColor(VitalColors.labelText)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(VitalColors.body).cornerRadius(4)
+            }.buttonStyle(.plain).padding(.leading, 4)
+
+            HStack(spacing: 3) {
+                Text("VOL").font(.system(size: 8)).foregroundColor(VitalColors.labelText)
+                VitalKnob(label: "", value: Binding(
+                    get: { viewModel.masterVolume },
+                    set: { viewModel.setMasterVolume($0) }
+                ), size: 28, color: VitalColors.modTeal, modDestination: "volume")
+            }
+            .padding(.trailing, 10).padding(.leading, 6)
         }
-    }
-}
-
-// MARK: - Filter section
-
-/// Serum-style slope / type, expressed with Vital's filter_N_style + filter_N_blend.
-enum FilterSlope: Int, CaseIterable, Identifiable {
-    case low6, low12, low18, low24, notch, band
-
-    var id: Int { rawValue }
-
-    var title: String {
-        switch self {
-        case .low6:  return "Low 6"
-        case .low12: return "Low 12"
-        case .low18: return "Low 18"
-        case .low24: return "Low 24"
-        case .notch: return "Notch"
-        case .band:  return "Band"
-        }
+        .frame(height: 44)
+        .background(VitalColors.headerBg)
+        .overlay(Rectangle().frame(height: 1)
+            .foregroundColor(VitalColors.panelEdge), alignment: .bottom)
     }
 
-    /// Vital filter_N_style: 0 = 12 dB, 1 = 24 dB, 2 = Notch Blend, 4 = B/P/N.
-    var style: Int {
-        switch self {
-        case .low6, .low12:  return 0
-        case .low18, .low24: return 1
-        case .notch:         return 2
-        case .band:          return 4
-        }
-    }
+    // MARK: Main body
 
-    /// BLEND value applied when the type is chosen (the knob stays editable).
-    var presetBlend: Float {
-        switch self {
-        case .low6:  return 0.35   // soft push toward band-pass: gentler high roll-off
-        case .notch: return 1.0    // centre of Notch Blend
-        default:     return 0      // pure low-pass, or pure band in B/P/N
-        }
-    }
+    private func mainBody(width: CGFloat) -> some View {
+        let narrow = width < 900
+        // Desktop Vital modulation column ~40%+; +15% vs previous 0.38 → ~0.437
+        let modWidth = min(490, max(390, width * 0.437))
+        return HStack(alignment: .top, spacing: 0) {
+            // Left macros
+            macrosColumn
+                .frame(width: 64)
 
-    /// Semitones added to the engine cutoff only (MG Low 18 match).
-    var cutoffOffset: Float { self == .low18 ? 2.5 : 0 }
-
-    /// Engine cutoff (MIDI note, 8…136) for the value shown on the panel.
-    func engineCutoff(_ panelCutoff: Float) -> Float {
-        min(136, panelCutoff + cutoffOffset)
-    }
-
-    /// Best label for a style read from the engine or a .vital file.
-    static func inferred(fromStyle style: Int) -> FilterSlope? {
-        switch style {
-        case 0: return .low12
-        case 1: return .low24
-        case 2: return .notch
-        case 4: return .band
-        default: return nil
-        }
-    }
-}
-
-/// One routing button (O1 / O2 / O3 / SMP / F1) in a filter panel.
-struct FilterInputButton: Identifiable {
-    let label: String
-    let isOn: Bool
-    let toggle: () -> Void
-
-    var id: String { label }
-}
-
-/// 0…1 knob position → "20 Hz" … "20.0 kHz" (cutoff note = 8 + 128 * v).
-private func cutoffLabel(_ v: Float) -> String {
-    let note = Double(v) * 128 + 8
-    let hz = min(20000, max(20, 440 * pow(2, (note - 69) / 12)))
-    if hz < 999.5 { return "\(Int(hz.rounded())) Hz" }
-    return String(format: "%.1f kHz", hz / 1000)
-}
-
-/// Inverse of `cutoffLabel`: Hz typed by the user → knob 0…1.
-private func cutoffKnobValue(fromHz hz: Double) -> Float {
-    let clamped = min(20000, max(20, hz))
-    let note = 69 + 12 * log2(clamped / 440)
-    return Float(min(1, max(0, (note - 8) / 128)))
-}
-
-/// KEYTRK knob 0…1 → −100 % … +100 %.
-private func keytrackLabel(_ v: Float) -> String { percentLabel(v * 2 - 1) }
-
-struct FilterSection: View {
-    var filterNumber: Int = 1
-    var accentColor: Color = VitalColors.warmOrange
-    @Binding var isOn: Bool
-    @Binding var cutoff: Float
-    @Binding var resonance: Float
-    @Binding var drive: Float
-    @Binding var model: Int
-    @Binding var blend: Float
-    var knobSize: CGFloat = 32
-    /// Optional KEYTRACK knob (0-1 → filter_N_keytrack -1…1).
-    var keytrack: Binding<Float>? = nil
-    /// Selected Serum slope / type (nil: the preset uses a style outside this list).
-    var slope: FilterSlope? = nil
-    var onSlope: (FilterSlope) -> Void = { _ in }
-    var inputs: [FilterInputButton] = []
-
-    var body: some View {
-        sectionChrome {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    powerLED(on: $isOn, color: accentColor)
-                    Text("FILTER \(filterNumber)")
-                        .font(.system(size: 10, weight: .bold)).tracking(1.2)
-                        .foregroundColor(VitalColors.bodyText)
-                    Spacer()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(Array(filterModelNames.enumerated()), id: \.offset) { idx, name in
-                                Button { model = idx } label: {
-                                    Text(name)
-                                        .font(.system(size: 7, weight: .bold))
-                                        .foregroundColor(model == idx ? VitalColors.rotaryBody : VitalColors.labelText)
-                                        .padding(.horizontal, 4).padding(.vertical, 3)
-                                        .background(model == idx ? accentColor : VitalColors.bodyHeading)
-                                        .cornerRadius(2)
-                                }.buttonStyle(.plain)
-                            }
+            if narrow {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 5) {
+                        if selectedTab == 1 {
+                            effectsStack
+                        } else if selectedTab == 2 {
+                            AUModMatrixView(engine: viewModel)
+                                .frame(minHeight: 320)
+                        } else {
+                            tabContent
+                        }
+                        ModulationSidePanel(engine: viewModel)
+                    }
+                    .padding(5)
+                }
+            } else {
+                Group {
+                    if selectedTab == 1 {
+                        effectsStack
+                            .padding(5)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if selectedTab == 2 {
+                        AUModMatrixView(engine: viewModel)
+                            .padding(5)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            tabContent
+                                .padding(5)
                         }
                     }
                 }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(VitalColors.bodyHeading)
+                .frame(maxWidth: .infinity)
 
-                VStack(spacing: 5) {
-                    slopeSelector
-                    FilterCurveView(cutoff: cutoff, resonance: resonance, color: accentColor)
-                        .frame(maxWidth: .infinity).frame(height: 60)
-                        .opacity(isOn ? 1 : 0.45)
-                    HStack(alignment: .top, spacing: 0) {
-                        knobColumn(cutoffLabel(cutoff)) {
-                            VitalKnob(label: "CUTOFF", value: $cutoff, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_cutoff",
-                                      valueText: cutoffLabel(cutoff), minValue: 20, maxValue: 20000, unit: "Hz",
-                                      textToValue: { cutoffKnobValue(fromHz: $0) })
-                        }
-                        Spacer(minLength: 2)
-                        knobColumn(percentLabel(resonance)) {
-                            VitalKnob(label: "RES", value: $resonance, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_resonance",
-                                      valueText: percentLabel(resonance))
-                        }
-                        Spacer(minLength: 2)
-                        knobColumn(percentLabel(drive)) {
-                            VitalKnob(label: "DRIVE", value: $drive, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_drive",
-                                      valueText: percentLabel(drive), minValue: 0, maxValue: 100, unit: "%",
-                                      textToValue: { Float($0 / 100.0) })
-                        }
-                        Spacer(minLength: 2)
-                        knobColumn(percentLabel(blend)) {
-                            VitalKnob(label: "BLEND", value: $blend, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_blend",
-                                      valueText: percentLabel(blend))
-                        }
-                        if let keytrack {
-                            Spacer(minLength: 2)
-                            knobColumn(keytrackLabel(keytrack.wrappedValue)) {
-                                VitalKnob(label: "KEYTRK", value: keytrack, size: knobSize, color: accentColor, modDestination: "filter_\(filterNumber)_keytrack",
-                                          valueText: keytrackLabel(keytrack.wrappedValue), minValue: -100, maxValue: 100, unit: "%")
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 2)
-                    if !inputs.isEmpty {
-                        inputRow
-                    }
+                ScrollView(.vertical, showsIndicators: false) {
+                    ModulationSidePanel(engine: viewModel)
+                        .padding(.horizontal, 5).padding(.vertical, 5)
                 }
-                .padding(8)
+                .frame(width: modWidth)
             }
         }
+        .frame(maxHeight: .infinity)
     }
 
-    /// Knob with its numeric readout underneath.
-    private func knobColumn<Knob: View>(_ readout: String, @ViewBuilder knob: () -> Knob) -> some View {
-        VStack(spacing: 2) {
-            knob()
-            Text(readout)
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundColor(VitalColors.bodyText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-        }
-        .frame(minWidth: 34, maxWidth: 44)
-    }
-
-    /// < Low 6 | Low 12 | Low 18 | Low 24 | Notch | Band >
-    private var slopeSelector: some View {
-        ScrollViewReader { proxy in
-            HStack(spacing: 2) {
-                slopeArrow("chevron.left", step: -1)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(FilterSlope.allCases) { item in
-                            Button { onSlope(item) } label: {
-                                Text(item.title)
-                                    .font(.system(size: 8, weight: .bold))
-                                    .fixedSize()
-                                    .foregroundColor(slope == item ? VitalColors.rotaryBody : VitalColors.labelText)
-                                    .padding(.horizontal, 5).padding(.vertical, 4)
-                                    .background(slope == item ? accentColor : VitalColors.bodyHeading)
-                                    .cornerRadius(2)
-                            }
-                            .buttonStyle(.plain)
-                            .id(item.id)
-                        }
-                    }
-                }
-                slopeArrow("chevron.right", step: 1)
-            }
-            .onChange(of: slope) { selected in
-                if let selected { proxy.scrollTo(selected.id) }
-            }
-        }
-        .background(VitalColors.widgetBg)
-        .cornerRadius(3)
-    }
-
-    private func slopeArrow(_ icon: String, step: Int) -> some View {
-        Button {
-            let all = FilterSlope.allCases
-            let current = slope?.rawValue ?? (step > 0 ? -1 : all.count)
-            let next = (current + step + all.count) % all.count
-            onSlope(all[next])
-        } label: {
-            Image(systemName: icon)
-                .font(.system(size: 8, weight: .bold))
+    private var macrosColumn: some View {
+        VStack(spacing: 0) {
+            Text("MACRO")
+                .font(.system(size: 7, weight: .bold))
+                .tracking(0.6)
                 .foregroundColor(VitalColors.labelText)
-                .frame(width: 18, height: 20)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
+                .padding(.top, 8)
+                .padding(.bottom, 4)
 
-    private var inputRow: some View {
-        HStack(spacing: 3) {
-            ForEach(inputs) { input in
-                Button(action: input.toggle) {
-                    Text(input.label)
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(input.isOn ? VitalColors.rotaryBody : VitalColors.labelText)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(input.isOn ? accentColor : VitalColors.bodyHeading)
+            // Even vertical gaps between macros like desktop Vital
+            ForEach(0..<4, id: \.self) { i in
+                if i > 0 { Spacer(minLength: 14) }
+                VStack(spacing: 2) {
+                    VitalKnob(label: "", value: Binding(
+                        get: { (0..<viewModel.macro.count).contains(i) ? viewModel.macro[i] : 0 },
+                        set: { viewModel.setMacro(i, $0) }
+                    ), size: 34, color: VitalColors.modTeal)
+                    .overlay(alignment: .topTrailing) {
+                        AUModLinkButton(source: "macro_control_\(i + 1)", compact: true)
+                            .offset(x: 11, y: -4)
+                    }
+                    Text("MACRO \(i + 1)")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundColor(VitalColors.bodyText)
+                        .fixedSize()
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(VitalColors.bodyHeading)
                         .cornerRadius(2)
                         .contentShape(Rectangle())
+                        .modSourceDrag("macro_control_\(i + 1)")
+                        .modTapArm("macro_control_\(i + 1)")
                 }
-                .buttonStyle(.plain)
             }
+
+            Spacer(minLength: 16)
+
+            // Pitch / Mod wheels live under macros on desktop Vital
+            WheelControl(label: "PITCH", value: $pitchBend,
+                         springReturn: true, color: VitalColors.warmOrange)
+                .frame(height: 90)
+                .onChange(of: pitchBend) { viewModel.sendPitchBend($0) }
+
+            WheelControl(label: "MOD", value: $modWheel,
+                         springReturn: false, color: VitalColors.modTeal)
+                .frame(height: 90)
+                .onChange(of: modWheel) { viewModel.sendModWheel($0) }
+                .padding(.bottom, 8)
         }
-    }
-}
-
-// MARK: - Right column: ENV / LFO / Random panels
-
-struct ModulationSidePanel: View {
-    @ObservedObject var engine: VitalAUViewModel
-    @State private var envTab = 0
-    @State private var lfoTab = 0
-    @State private var lfoShapeToken = 0
-    @State private var lfoGridSnap = false
-    @State private var lfoSmoothOn = false
-    @State private var randomTab = 0
-
-    var body: some View {
-        VStack(spacing: 5) {
-            envPanel
-            lfoPanel
-            randomPanel
-        }
+        .padding(.horizontal, 4)
+        .frame(maxHeight: .infinity)
+        .background(VitalColors.headerBg)
+        .overlay(Rectangle().frame(width: 1)
+            .foregroundColor(VitalColors.panelEdge), alignment: .trailing)
     }
 
-    // ENV 1-6
-    private var envPanel: some View {
-        sectionChrome {
-            VStack(spacing: 0) {
-                HStack(spacing: 2) {
-                    ForEach(0..<6, id: \.self) { i in
-                        Button { envTab = i } label: {
-                            Text("ENV \(i + 1)")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(envTab == i ? VitalColors.rotaryBody : VitalColors.labelText)
-                                .padding(.horizontal, 5).padding(.vertical, 4)
-                                .background(envTab == i ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        .modSourceDrag("env_\(i + 1)")
-                        .modTapArm("env_\(i + 1)")
-                    }
-                    Spacer()
-                    AUModLinkButton(source: "env_\(envTab + 1)")
-                }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(VitalColors.bodyHeading)
-
-                let stages = envStages(envTab)
-                VStack(spacing: 8) {
-                    EnvelopeShapeView(
-                        delay: 0,
-                        attack: stages.attack.wrappedValue,
-                        hold: stages.hold.wrappedValue,
-                        decay: stages.decay.wrappedValue,
-                        sustain: stages.sustain.wrappedValue,
-                        release: stages.release.wrappedValue,
-                        decayPower: engine.envDecayPower[safe: envTab] ?? 0,
-                        color: VitalColors.modTeal
-                    )
-                    .frame(height: 78)
-
-                    HStack(spacing: 0) {
-                        VitalKnob(label: "ATK", value: stages.attack, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_attack",
-                                  valueText: Self.envTimeText(stages.attack.wrappedValue, maxRaw: Self.envTimeMax),
-                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
-                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
-                        Spacer(minLength: 4)
-                        VitalKnob(label: "HLD", value: stages.hold, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_hold",
-                                  valueText: Self.envTimeText(stages.hold.wrappedValue, maxRaw: Self.envHoldMax),
-                                  minValue: 0, maxValue: 4, unit: "s", showsValue: true,
-                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envHoldMax) })
-                        Spacer(minLength: 4)
-                        VitalKnob(label: "DEC", value: stages.decay, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_decay",
-                                  valueText: Self.envTimeText(stages.decay.wrappedValue, maxRaw: Self.envTimeMax),
-                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
-                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
-                        Spacer(minLength: 4)
-                        VitalKnob(label: "SUS", value: stages.sustain, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_sustain",
-                                  showsValue: true)
-                        Spacer(minLength: 4)
-                        VitalKnob(label: "REL", value: stages.release, size: 34, color: VitalColors.modTeal, modDestination: "env_\(envTab + 1)_release",
-                                  valueText: Self.envTimeText(stages.release.wrappedValue, maxRaw: Self.envTimeMax),
-                                  minValue: 0, maxValue: 32, unit: "s", showsValue: true,
-                                  textToValue: { Self.envTimeValue(seconds: $0, maxRaw: Self.envTimeMax) })
-                        Spacer(minLength: 4)
-                        VitalKnob(label: "CURVE", value: Binding(
-                            get: { min(1, max(0, ((engine.envDecayPower[safe: envTab] ?? 0) + 6) / 12)) },
-                            set: { engine.setEnvDecayPower(envTab, $0 * 12 - 6) }
-                        ), size: 34, color: VitalColors.warmOrange, minValue: -6, maxValue: 6, showsValue: true)
-                    }
-                    .padding(.horizontal, 4)
-                }
-                .padding(10)
-            }
-        }
-    }
-
-    /// Vital's real envelope ranges: attack/decay/release raw 0…2.37842 (time = raw⁴ s,
-    /// i.e. up to ~32 s), hold raw 0…1.41421. Knobs stay normalised 0…1.
-    private static let envTimeMax: Float = 2.37842
-    private static let envHoldMax: Float = 1.4142135
-
-    /// Knob 0…1 → real stage time (raw⁴ seconds), e.g. "250 ms" or "1.20 s".
-    private static func envTimeText(_ knob: Float, maxRaw: Float) -> String {
-        let seconds = pow(Double(knob) * Double(maxRaw), 4)
-        if seconds < 1 { return "\(Int((seconds * 1000).rounded())) ms" }
-        return seconds < 10 ? String(format: "%.2f s", seconds) : String(format: "%.1f s", seconds)
-    }
-
-    /// Number typed by the user → knob 0…1. Up to 32 it is seconds; above 32 it is
-    /// milliseconds, as in Serum ("246" → 0.246 s).
-    private static func envTimeValue(seconds: Double, maxRaw: Float) -> Float {
-        let s = seconds > 32 ? seconds / 1000 : seconds
-        return Float(pow(max(0, s), 0.25)) / maxRaw
-    }
-
-    private func envStages(_ i: Int) -> (
-        attack: Binding<Float>, hold: Binding<Float>,
-        decay: Binding<Float>, sustain: Binding<Float>, release: Binding<Float>
-    ) {
-        let raw = envStagesRaw(i)
-        func scaled(_ b: Binding<Float>, _ maxValue: Float) -> Binding<Float> {
-            Binding(
-                get: { min(1, max(0, b.wrappedValue / maxValue)) },
-                set: { b.wrappedValue = min(1, max(0, $0)) * maxValue }
-            )
-        }
-        return (
-            scaled(raw.attack, Self.envTimeMax),
-            scaled(raw.hold, Self.envHoldMax),
-            scaled(raw.decay, Self.envTimeMax),
-            raw.sustain,
-            scaled(raw.release, Self.envTimeMax)
-        )
-    }
-
-    private func envStagesRaw(_ i: Int) -> (
-        attack: Binding<Float>, hold: Binding<Float>,
-        decay: Binding<Float>, sustain: Binding<Float>, release: Binding<Float>
-    ) {
-        switch i {
-        case 1: return (
-            Binding(get: { engine.env2Attack }, set: { engine.setEnv2Attack($0) }),
-            Binding(get: { engine.env2Hold }, set: { engine.setEnv2Hold($0) }),
-            Binding(get: { engine.env2Decay }, set: { engine.setEnv2Decay($0) }),
-            Binding(get: { engine.env2Sustain }, set: { engine.setEnv2Sustain($0) }),
-            Binding(get: { engine.env2Release }, set: { engine.setEnv2Release($0) })
-        )
-        case 2: return (
-            Binding(get: { engine.env3Attack }, set: { engine.setEnv3Attack($0) }),
-            Binding(get: { engine.env3Hold }, set: { engine.setEnv3Hold($0) }),
-            Binding(get: { engine.env3Decay }, set: { engine.setEnv3Decay($0) }),
-            Binding(get: { engine.env3Sustain }, set: { engine.setEnv3Sustain($0) }),
-            Binding(get: { engine.env3Release }, set: { engine.setEnv3Release($0) })
-        )
-        case 3: return (
-            Binding(get: { engine.env4Attack }, set: { engine.setEnv4Attack($0) }),
-            Binding(get: { engine.env4Hold }, set: { engine.setEnv4Hold($0) }),
-            Binding(get: { engine.env4Decay }, set: { engine.setEnv4Decay($0) }),
-            Binding(get: { engine.env4Sustain }, set: { engine.setEnv4Sustain($0) }),
-            Binding(get: { engine.env4Release }, set: { engine.setEnv4Release($0) })
-        )
-        case 4: return (
-            Binding(get: { engine.env5Attack }, set: { engine.setEnv5Attack($0) }),
-            Binding(get: { engine.env5Hold }, set: { engine.setEnv5Hold($0) }),
-            Binding(get: { engine.env5Decay }, set: { engine.setEnv5Decay($0) }),
-            Binding(get: { engine.env5Sustain }, set: { engine.setEnv5Sustain($0) }),
-            Binding(get: { engine.env5Release }, set: { engine.setEnv5Release($0) })
-        )
-        case 5: return (
-            Binding(get: { engine.env6Attack }, set: { engine.setEnv6Attack($0) }),
-            Binding(get: { engine.env6Hold }, set: { engine.setEnv6Hold($0) }),
-            Binding(get: { engine.env6Decay }, set: { engine.setEnv6Decay($0) }),
-            Binding(get: { engine.env6Sustain }, set: { engine.setEnv6Sustain($0) }),
-            Binding(get: { engine.env6Release }, set: { engine.setEnv6Release($0) })
-        )
-        default: return (
-            Binding(get: { engine.env1Attack }, set: { engine.setEnv1Attack($0) }),
-            Binding(get: { engine.env1Hold }, set: { engine.setEnv1Hold($0) }),
-            Binding(get: { engine.env1Decay }, set: { engine.setEnv1Decay($0) }),
-            Binding(get: { engine.env1Sustain }, set: { engine.setEnv1Sustain($0) }),
-            Binding(get: { engine.env1Release }, set: { engine.setEnv1Release($0) })
-        )
-        }
-    }
-
-    // LFO 1-8
-    private var lfoPanel: some View {
-        sectionChrome {
-            VStack(spacing: 0) {
-                HStack(spacing: 4) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(0..<8, id: \.self) { i in
-                            Button { lfoTab = i; lfoSmoothOn = engine.lfoSmooth(index: i) } label: {
-                                Text("LFO \(i + 1)")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundColor(lfoTab == i ? VitalColors.rotaryBody : VitalColors.labelText)
-                                    .padding(.horizontal, 5).padding(.vertical, 4)
-                                    .background(lfoTab == i ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                    .cornerRadius(2)
-                            }.buttonStyle(.plain)
-                            .modSourceDrag("lfo_\(i + 1)")
-                            .modTapArm("lfo_\(i + 1)")
-                        }
-                    }
-                }
-                    AUModLinkButton(source: "lfo_\(lfoTab + 1)")
-                }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(VitalColors.bodyHeading)
-
-                VStack(spacing: 6) {
-                    AULfoShapeView(viewModel: engine, lfoIndex: lfoTab, color: VitalColors.modTeal,
-                                 reloadToken: lfoShapeToken, gridSnap: lfoGridSnap)
-                        .frame(height: 64)
-                    HStack(spacing: 2) {
-                        ForEach([("TRI", 1), ("SIN", 3), ("SQ", 2), ("SAW", 4)], id: \.1) { name, shape in
-                            Button {
-                                _ = engine.initLfoShape(index: lfoTab, shape: shape)
-                                lfoSmoothOn = engine.lfoSmooth(index: lfoTab)
-                                lfoShapeToken += 1
-                            } label: {
-                                Text(name)
-                                    .font(.system(size: 7, weight: .bold))
-                                    .foregroundColor(VitalColors.labelText)
-                                    .padding(.horizontal, 4).padding(.vertical, 3)
-                                    .background(VitalColors.bodyHeading)
-                                    .cornerRadius(2)
-                            }.buttonStyle(.plain)
-                        }
-                        Button {
-                            lfoSmoothOn.toggle()
-                            _ = engine.setLfoSmooth(index: lfoTab, enabled: lfoSmoothOn)
-                            lfoShapeToken += 1
-                        } label: {
-                            Text("SMOOTH")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundColor(lfoSmoothOn ? .black : VitalColors.labelText)
-                                .padding(.horizontal, 4).padding(.vertical, 3)
-                                .background(lfoSmoothOn ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        Button {
-                            lfoGridSnap.toggle()
-                        } label: {
-                            Text("GRID")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundColor(lfoGridSnap ? .black : VitalColors.labelText)
-                                .padding(.horizontal, 4).padding(.vertical, 3)
-                                .background(lfoGridSnap ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        Button {
-                            AULfoShapeClipboard.data = engine.lfoStateJSON(index: lfoTab)
-                        } label: {
-                            Text("CPY")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundColor(VitalColors.labelText)
-                                .padding(.horizontal, 4).padding(.vertical, 3)
-                                .background(VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        Button {
-                            guard let data = AULfoShapeClipboard.data else { return }
-                            _ = engine.setLfoStateJSON(index: lfoTab, data: data)
-                            lfoSmoothOn = engine.lfoSmooth(index: lfoTab)
-                            lfoShapeToken += 1
-                        } label: {
-                            Text("PST")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundColor(AULfoShapeClipboard.data == nil ? VitalColors.labelText.opacity(0.4) : VitalColors.labelText)
-                                .padding(.horizontal, 4).padding(.vertical, 3)
-                                .background(VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        Spacer(minLength: 0)
-                    }
-                    HStack(alignment: .top, spacing: 0) {
-                        lfoRateKnob
-                        Spacer(minLength: 8)
-                        VitalKnob(label: "PHASE", value: Binding(
-                            get: { engine.lfoPhases[safe: lfoTab] ?? 0 },
-                            set: { engine.setLfoPhase(lfoTab, $0) }
-                        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_phase")
-                        Spacer(minLength: 8)
-                        VitalKnob(label: "AMT", value: Binding(
-                            get: { engine.lfoAmounts[safe: lfoTab] ?? 0 },
-                            set: { engine.setLfoAmount(lfoTab, $0) }
-                        ), size: 32, color: VitalColors.modTeal)
-                        Spacer(minLength: 8)
-                        lfoSyncTypeSelector
-                    }
-                    .padding(.horizontal, 4)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(Array(["SEC", "TEMPO", "DOT", "TRIP", "KEY"].enumerated()), id: \.offset) { idx, name in
-                                Button { engine.setLfoSync(lfoTab, idx) } label: {
-                                    Text(name)
-                                        .font(.system(size: 7, weight: .bold))
-                                        .foregroundColor((engine.lfoSyncs[safe: lfoTab] ?? 1) == idx ? .black : VitalColors.labelText)
-                                        .padding(.horizontal, 4).padding(.vertical, 3)
-                                        .background((engine.lfoSyncs[safe: lfoTab] ?? 1) == idx ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                        .cornerRadius(2)
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    lfoTempoRow
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(Array(VitalAUViewModel.lfoTargetNames.enumerated()), id: \.offset) { idx, name in
-                                Button { engine.setLfoTarget(lfoTab, idx) } label: {
-                                    Text(name)
-                                        .font(.system(size: 7, weight: .bold))
-                                        .foregroundColor((engine.lfoTargets[safe: lfoTab] ?? 0) == idx ? .black : VitalColors.labelText)
-                                        .padding(.horizontal, 4).padding(.vertical, 3)
-                                        .background((engine.lfoTargets[safe: lfoTab] ?? 0) == idx ? VitalColors.modTeal : VitalColors.bodyHeading)
-                                        .cornerRadius(2)
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-                .padding(8)
-            }
-        }
-    }
-
-    /// RATE with its readout: Hz in SEC mode; otherwise the division (or KEY) that
-    /// actually sets the speed, since lfo_N_frequency is unused there.
-    private var lfoRateKnob: some View {
-        let rate = engine.lfoRates[safe: lfoTab] ?? 0.25
-        let sync = engine.lfoSyncs[safe: lfoTab] ?? 1
-        let isHz = sync == 0
-        let text: String
-        if isHz {
-            text = Self.lfoHzText(rate)
-        } else if sync == 4 {
-            text = "KEY"
-        } else {
-            let tempo = engine.lfoTempos[safe: lfoTab] ?? 8
-            let name = VitalAUViewModel.tempoNames[safe: tempo] ?? ""
-            text = name + (sync == 2 ? " D" : (sync == 3 ? " T" : ""))
-        }
-        let toValue: ((Double) -> Float)? = isHz
-            ? { hz in Float((log2(max(hz, 1.0 / 128.0)) + 7) / 16) }
-            : nil
-        return VitalKnob(label: "RATE", value: Binding(
-            get: { engine.lfoRates[safe: lfoTab] ?? 0.25 },
-            set: { engine.setLfoRate(lfoTab, $0) }
-        ), size: 32, color: VitalColors.modTeal, modDestination: "lfo_\(lfoTab + 1)_frequency",
-           valueText: text, minValue: isHz ? 0.0078125 : 0, maxValue: isHz ? 512 : 1,
-           unit: isHz ? "Hz" : "", showsValue: true, textToValue: toValue)
-    }
-
-    /// lfo_N_frequency is log2(Hz): knob 0…1 → 2^(-7…9).
-    private static func lfoHzText(_ knob: Float) -> String {
-        let hz = pow(2.0, Double(knob) * 16.0 - 7.0)
-        if hz < 1 { return String(format: "%.3f Hz", hz) }
-        if hz < 10 { return String(format: "%.2f Hz", hz) }
-        return String(format: hz < 100 ? "%.1f Hz" : "%.0f Hz", hz)
-    }
-
-    /// TRIG / ENV / FREE → lfo_N_sync_type 0 / 2 / 1.
-    private var lfoSyncTypeSelector: some View {
-        let current = engine.lfoSyncTypes[safe: lfoTab] ?? 0
-        return HStack(spacing: 2) {
-            ForEach([0, 2, 1], id: \.self) { type in
-                Button { engine.setLfoSyncType(lfoTab, type) } label: {
-                    Text(["TRIG", "FREE", "ENV"][type])
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundColor(current == type ? .black : VitalColors.labelText)
-                        .padding(.horizontal, 4).padding(.vertical, 3)
-                        .background(current == type ? VitalColors.modTeal : VitalColors.bodyHeading)
-                        .cornerRadius(2)
-                }.buttonStyle(.plain)
-            }
-        }
-        .fixedSize()
-    }
-
-    /// lfo_N_tempo — only meaningful when the LFO is in a tempo mode (TEMPO / DOT / TRIP).
     @ViewBuilder
-    private var lfoTempoRow: some View {
-        let sync = engine.lfoSyncs[safe: lfoTab] ?? 1
-        if sync >= 1 && sync <= 3 {
-            HStack(spacing: 0) {
-                tempoStepper(label: "TEMPO", names: VitalAUViewModel.tempoNames,
-                             value: engine.lfoTempos[safe: lfoTab] ?? 8,
-                             color: VitalColors.modTeal) { engine.setLfoTempo(lfoTab, $0) }
-                Spacer(minLength: 0)
+    private var tabContent: some View {
+        switch selectedTab {
+        case 0: voiceTab
+        case 1: effectsTab
+        case 2: MatrixTab(engine: viewModel)
+        default: AdvancedTab(engine: viewModel)
+        }
+    }
+
+    // MARK: VOICE
+
+    private var voiceTab: some View {
+        VStack(spacing: 5) {
+            oscSection(1)
+            oscSection(2)
+            oscSection(3)
+            SampleSection(engine: viewModel)
+            HStack(alignment: .top, spacing: 5) {
+                filter1Panel
+                filter2Panel
             }
         }
     }
 
-    // Random 1-4
-    private var randomPanel: some View {
-        sectionChrome {
-            VStack(spacing: 0) {
-                HStack(spacing: 2) {
-                    ForEach(0..<4, id: \.self) { i in
-                        Button { randomTab = i } label: {
-                            Text("RND \(i + 1)")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(randomTab == i ? VitalColors.rotaryBody : VitalColors.labelText)
-                                .padding(.horizontal, 5).padding(.vertical, 4)
-                                .background(randomTab == i ? VitalColors.warmOrange : VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                        .modSourceDrag("random_\(i + 1)")
-                        .modTapArm("random_\(i + 1)")
-                    }
-                    Spacer()
-                    AUModLinkButton(source: "random_\(randomTab + 1)")
-                }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(VitalColors.bodyHeading)
-
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("STYLE")
-                            .font(.system(size: 7)).foregroundColor(VitalColors.labelText)
-                        HStack(spacing: 0) {
-                            Button {
-                                engine.setRandomStyle(randomTab, max(0, (engine.randomStyle[safe: randomTab] ?? 0) - 1))
-                            } label: {
-                                Image(systemName: "chevron.left").font(.system(size: 8))
-                                    .foregroundColor(VitalColors.labelText).frame(width: 18, height: 22)
-                            }.buttonStyle(.plain)
-                            Text(randomStyleNames[min(engine.randomStyle[safe: randomTab] ?? 0, randomStyleNames.count - 1)])
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(VitalColors.warmOrange)
-                                .frame(minWidth: 56)
-                            Button {
-                                engine.setRandomStyle(randomTab, min(randomStyleNames.count - 1, (engine.randomStyle[safe: randomTab] ?? 0) + 1))
-                            } label: {
-                                Image(systemName: "chevron.right").font(.system(size: 8))
-                                    .foregroundColor(VitalColors.labelText).frame(width: 18, height: 22)
-                            }.buttonStyle(.plain)
-                        }
-                        .background(VitalColors.widgetBg).cornerRadius(3)
-                    }
-                    VitalKnob(label: "RATE", value: Binding(
-                        get: { engine.randomRate[safe: randomTab] ?? 0.25 },
-                        set: { engine.setRandomRate(randomTab, $0) }
-                    ), size: 32, color: VitalColors.warmOrange, modDestination: "random_\(randomTab + 1)_frequency")
-                    Spacer()
-                }
-                .padding(10)
-            }
-        }
-    }
-}
-
-extension Array {
-    subscript(safe index: Int) -> Element? {
-        indices.contains(index) ? self[index] : nil
-    }
-}
-
-// MARK: - FX effect row
-
-// MARK: - Matrix tab
-
-struct MatrixTab: View {
-    @ObservedObject var engine: VitalAUViewModel
-    var body: some View { AUModMatrixView(engine: engine) }
-}
-
-// MARK: - Advanced tab
-
-struct AdvancedTab: View {
-    @ObservedObject var engine: VitalAUViewModel
-
-    var body: some View {
-        VStack(spacing: 10) {
-            sectionChrome {
-                VStack(spacing: 0) {
-                    Text("VOICE")
-                        .font(.system(size: 10, weight: .bold)).tracking(1.2)
-                        .foregroundColor(VitalColors.bodyText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(VitalColors.bodyHeading)
-
-                    HStack(spacing: 16) {
-                        VStack(spacing: 4) {
-                            Text("POLY").font(.system(size: 8)).foregroundColor(VitalColors.labelText)
-                            HStack(spacing: 4) {
-                                Button { engine.setPolyphony(engine.polyphony - 1) } label: {
-                                    Text("−").frame(width: 22, height: 22)
-                                        .background(VitalColors.bodyHeading).cornerRadius(3)
-                                }.buttonStyle(.plain)
-                                Text("\(engine.polyphony)")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundColor(VitalColors.bodyText).frame(width: 28)
-                                Button { engine.setPolyphony(engine.polyphony + 1) } label: {
-                                    Text("+").frame(width: 22, height: 22)
-                                        .background(VitalColors.bodyHeading).cornerRadius(3)
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                        Button { engine.setLegato(!engine.legato) } label: {
-                            Text("LEGATO")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(engine.legato ? .black : VitalColors.labelText)
-                                .padding(.horizontal, 10).padding(.vertical, 8)
-                                .background(engine.legato ? VitalColors.accent : VitalColors.bodyHeading)
-                                .cornerRadius(4)
-                        }.buttonStyle(.plain)
-
-                        VitalKnob(label: "GLIDE", value: Binding(
-                            get: { engine.glide }, set: { engine.setGlide($0) }
-                        ), size: 34, color: VitalColors.accent, modDestination: "portamento_time")
-
-                        VitalKnob(label: "PB RANGE", value: Binding(
-                            get: { engine.pitchBendRange / 48 },
-                            set: { engine.setPitchBendRange($0 * 48) }
-                        ), size: 34, color: VitalColors.warmOrange, minValue: 0, maxValue: 48, unit: "st")
-
-                        VStack(spacing: 4) {
-                            Text("OVERSAMPLE")
-                                .font(.system(size: 8)).foregroundColor(VitalColors.labelText)
-                            HStack(spacing: 2) {
-                                ForEach(Array(["1×", "2×", "4×", "8×"].enumerated()), id: \.offset) { idx, label in
-                                    Button { engine.setOversampling(idx) } label: {
-                                        Text(label)
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundColor(engine.oversampling == idx ? .black : VitalColors.labelText)
-                                            .frame(width: 30, height: 24)
-                                            .background(engine.oversampling == idx ? VitalColors.accent : VitalColors.bodyHeading)
-                                            .cornerRadius(3)
-                                    }.buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        Spacer()
-                    }
-                    .padding(12)
-                }
-            }
-
-            ForEach(1...3, id: \.self) { osc in
-                oscAdvanced(osc)
-            }
-        }
-    }
-
-    private func oscAdvanced(_ n: Int) -> some View {
-        let i = n - 1
-        return sectionChrome {
-            VStack(spacing: 0) {
-                Text("OSC \(n) ADVANCED")
-                    .font(.system(size: 10, weight: .bold)).tracking(1.2)
-                    .foregroundColor(VitalColors.bodyText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(VitalColors.bodyHeading)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 16) {
-                        VitalKnob(label: "DETUNE PWR", value: Binding(
-                            get: {
-                                switch n {
-                                case 2: return engine.osc2DetunePower
-                                case 3: return engine.osc3DetunePower
-                                default: return engine.osc1DetunePower
-                                }
-                            },
-                            set: {
-                                switch n {
-                                case 2: engine.setOsc2DetunePower($0)
-                                case 3: engine.setOsc3DetunePower($0)
-                                default: engine.setOsc1DetunePower($0)
-                                }
-                            }
-                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_power")
-                        VitalKnob(label: "RND PHASE", value: Binding(
-                            get: {
-                                switch n {
-                                case 2: return engine.osc2RandomPhase
-                                case 3: return engine.osc3RandomPhase
-                                default: return engine.osc1RandomPhase
-                                }
-                            },
-                            set: {
-                                switch n {
-                                case 2: engine.setOsc2RandomPhase($0)
-                                case 3: engine.setOsc3RandomPhase($0)
-                                default: engine.setOsc1RandomPhase($0)
-                                }
-                            }
-                        ), size: 34, color: VitalColors.modTeal, modDestination: "osc_\(n)_random_phase")
-                        VStack(spacing: 1) {
-                            VitalKnob(label: "UNI BLEND", value: Binding(
-                                get: { engine.oscUnisonBlend[i] },
-                                set: { engine.setOscUnisonBlend(i, $0) }
-                            ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_unison_blend")
-                            Text(percentLabel(engine.oscUnisonBlend[i]))
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundColor(VitalColors.accent)
-                        }
-                        VitalKnob(label: "ST SPREAD", value: Binding(
-                            get: { engine.oscStereoSpread[i] },
-                            set: { engine.setOscStereoSpread(i, $0) }
-                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_stereo_spread")
-                        VitalKnob(label: "DET RANGE", value: Binding(
-                            get: { engine.oscDetuneRange[i] / 48 },
-                            set: { engine.setOscDetuneRange(i, $0 * 48) }
-                        ), size: 34, color: VitalColors.accent, modDestination: "osc_\(n)_detune_range",
-                           minValue: 0, maxValue: 48, unit: "st")
-                        stackStylePicker(i)
-                    }
-                    .padding(12)
-                }
-            }
-        }
-    }
-
-    private func stackStylePicker(_ i: Int) -> some View {
-        let names = VitalAUViewModel.stackStyleNames
-        let cur = min(max(engine.oscStackStyle[i], 0), names.count - 1)
-        return VStack(spacing: 4) {
-            VitalKnobLabel("STACK")
-            HStack(spacing: 0) {
-                Button { engine.setOscStackStyle(i, cur - 1) } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 8))
-                        .foregroundColor(VitalColors.labelText).frame(width: 20, height: 24)
-                }.buttonStyle(.plain)
-                Text(names[cur])
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(VitalColors.accent)
-                    .frame(minWidth: 52)
-                Button { engine.setOscStackStyle(i, cur + 1) } label: {
-                    Image(systemName: "chevron.right").font(.system(size: 8))
-                        .foregroundColor(VitalColors.labelText).frame(width: 20, height: 24)
-                }.buttonStyle(.plain)
-            }
-            .background(VitalColors.widgetBg).cornerRadius(3)
-        }
-    }
-}
-
-// MARK: - Modulation connection model
-
-struct ModConnection: Identifiable, Equatable {
-    let id = UUID()
-    var source: String
-    var destination: String
-    var amount: Float
-    var bipolar: Bool = false
-    var stereo: Bool = false
-    var bypass: Bool = false
-    var power: Float = 0
-    var index: Int = 0
-
-    var routeKey: String { source + ">" + destination }
-
-    /// "+50 %" label used by the knob rings.
-    var amountPercentText: String {
-        let p = Int((amount * 100).rounded())
-        return p > 0 ? "+\(p) %" : "\(p) %"
-    }
-}
-
-// MARK: - Modulation matrix
-
-struct AUModMatrixView: View {
-    @ObservedObject var engine: VitalAUViewModel
-    @State private var addSource = "lfo_1"
-    @State private var addDest = "filter_1_cutoff"
-    @State private var filterText = ""
-    @State private var scrollTarget: String? = nil
-
-    private var sources: [String] {
-        engine.modulationSources.isEmpty ? Self.fallbackSources : engine.modulationSources
-    }
-
-    private var destinations: [String] {
-        engine.modulationDestinations.isEmpty ? Self.fallbackDestinations : engine.modulationDestinations
-    }
-
-    private var filteredConnections: [ModConnection] {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return engine.modConnections }
-        return engine.modConnections.filter {
-            $0.source.lowercased().contains(q) || $0.destination.lowercased().contains(q)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            columnLabels
-            ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(filteredConnections, id: \.routeKey) { conn in
-                        AUModMatrixRow(engine: engine, connection: conn)
-                            .id(conn.routeKey)
-                    }
-                    if engine.modConnections.isEmpty {
-                        Text("No modulation connections — add one below")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(VitalColors.labelText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
-                    }
-                }
-                .padding(8)
-            }
-            .onChange(of: scrollTarget) { target in
-                guard let target else { return }
-                DispatchQueue.main.async {
-                    withAnimation { proxy.scrollTo(target, anchor: .center) }
-                    scrollTarget = nil
-                }
-            }
-            }
-            addBar
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(VitalColors.body)
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(VitalColors.panelEdge, lineWidth: 1))
+    // Each filter panel is built on its own to keep type-checking light.
+    private var filter1Panel: some View {
+        FilterSection(
+            filterNumber: 1, accentColor: VitalColors.warmOrange,
+            isOn: Binding(get: { viewModel.filter1On }, set: { viewModel.setFilter1On($0) }),
+            cutoff: Binding(get: { VitalAUViewModel.cutoffKnobPosition(fromNote: viewModel.filterCutoff) },
+                            set: { viewModel.setFilterCutoff(VitalAUViewModel.cutoffNote(fromKnob: $0)) }),
+            resonance: Binding(get: { viewModel.filterResonance }, set: { viewModel.setFilterResonance($0) }),
+            drive: Binding(get: { viewModel.filterDrive }, set: { viewModel.setFilterDrive($0) }),
+            model: Binding(get: { viewModel.filterModel }, set: { viewModel.setFilterModel($0) }),
+            blend: Binding(get: { viewModel.filter1Blend }, set: { viewModel.setFilter1Blend($0) }),
+            keytrack: Binding(get: { viewModel.filter1Keytrack }, set: { viewModel.setFilter1Keytrack($0) }),
+            slope: viewModel.filter1Slope,
+            onSlope: { viewModel.setFilterSlope(1, $0) },
+            inputs: sourceInputs(filter: 1)
         )
-        .onAppear {
-            engine.refreshModulations()
-            if sources.contains("lfo_1") { addSource = "lfo_1" }
-            else if let s = sources.first { addSource = s }
-            if destinations.contains("filter_1_cutoff") { addDest = "filter_1_cutoff" }
-            else if let d = destinations.first { addDest = d }
+    }
+
+    private var filter2Panel: some View {
+        FilterSection(
+            filterNumber: 2, accentColor: VitalColors.warmOrange,
+            isOn: Binding(get: { viewModel.filter2On }, set: { viewModel.setFilter2On($0) }),
+            cutoff: Binding(get: { VitalAUViewModel.cutoffKnobPosition(fromNote: viewModel.filter2Cutoff) },
+                            set: { viewModel.setFilter2Cutoff(VitalAUViewModel.cutoffNote(fromKnob: $0)) }),
+            resonance: Binding(get: { viewModel.filter2Resonance }, set: { viewModel.setFilter2Resonance($0) }),
+            drive: Binding(get: { viewModel.filter2Drive }, set: { viewModel.setFilter2Drive($0) }),
+            model: Binding(get: { viewModel.filter2Model }, set: { viewModel.setFilter2Model($0) }),
+            blend: Binding(get: { viewModel.filter2Blend }, set: { viewModel.setFilter2Blend($0) }),
+            keytrack: Binding(get: { viewModel.filter2Keytrack }, set: { viewModel.setFilter2Keytrack($0) }),
+            slope: viewModel.filter2Slope,
+            onSlope: { viewModel.setFilterSlope(2, $0) },
+            inputs: sourceInputs(filter: 2) + [serialInput]
+        )
+    }
+
+    private func sourceInputs(filter: Int) -> [FilterInputButton] {
+        let sources: [(label: String, id: String)] = [
+            ("O1", "osc1"), ("O2", "osc2"), ("O3", "osc3"), ("SMP", "sample")
+        ]
+        return sources.map { source in
+            FilterInputButton(
+                label: source.label,
+                isOn: viewModel.isSource(source.id, routedTo: filter),
+                toggle: { viewModel.toggleFilterInput(source.id, filter: filter) }
+            )
         }
     }
 
-    private var header: some View {
+    private var serialInput: FilterInputButton {
+        FilterInputButton(
+            label: "F1",
+            isOn: viewModel.filter2FromFilter1,
+            toggle: { viewModel.setFilter2FromFilter1(!viewModel.filter2FromFilter1) }
+        )
+    }
+
+    // Built outside oscSection to keep its type-checking light.
+    private func unisonBlendBinding(_ i: Int) -> Binding<Float> {
+        Binding(get: { viewModel.oscUnisonBlend[i] }, set: { viewModel.setOscUnisonBlend(i, $0) })
+    }
+
+    private var osc3DirectOutBinding: Binding<Bool> {
+        Binding(get: { viewModel.osc3Destination == VitalAUViewModel.directOutDestination },
+                set: { viewModel.setOsc3DirectOut($0) })
+    }
+
+    private func oscSection(_ n: Int) -> some View {
+        switch n {
+        case 2:
+            return AnyView(OscillatorSection(
+                title: "OSC 2",
+                isOn: Binding(get: { viewModel.osc2On }, set: { viewModel.setOsc2On($0) }),
+                waveform: Binding(get: { viewModel.osc2WaveForm }, set: { viewModel.setOsc2Waveform($0) }),
+                waveFrame: Binding(get: { viewModel.osc2WaveFrame }, set: { viewModel.setOsc2WaveFrame($0) }),
+                level: Binding(get: { viewModel.osc2Level }, set: { viewModel.setOsc2Level($0) }),
+                pan: Binding(get: { viewModel.osc2Pan }, set: { viewModel.setOsc2Pan($0) }),
+                transpose: Binding(get: { viewModel.osc2Transpose }, set: { viewModel.setOsc2Transpose($0) }),
+                destination: Binding(get: { viewModel.osc2Destination }, set: { viewModel.setOsc2Destination($0) }),
+                unisonVoices: Binding(get: { viewModel.osc2UnisonVoices }, set: { viewModel.setOsc2UnisonVoices($0) }),
+                unisonDetune: Binding(get: { viewModel.osc2UnisonDetune }, set: { viewModel.setOsc2UnisonDetune($0) }),
+                phase: Binding(get: { viewModel.osc2Phase }, set: { viewModel.setOsc2Phase($0) }),
+                spectralMorphType: Binding(get: { viewModel.osc2SpectralMorphType }, set: { viewModel.setOsc2SpectralMorphType($0) }),
+                spectralMorphAmount: Binding(get: { viewModel.osc2SpectralMorphAmount }, set: { viewModel.setOsc2SpectralMorphAmount($0) }),
+                distortionType: Binding(get: { viewModel.osc2DistortionType }, set: { viewModel.setOsc2DistortionType($0) }),
+                distortionAmount: Binding(get: { viewModel.osc2DistortionAmount }, set: { viewModel.setOsc2DistortionAmount($0) }),
+                displayFrames: viewModel.osc2DisplayFrames,
+                wavetableName: viewModel.osc2WavetableName,
+                onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 1) },
+                tuneValue: viewModel.oscTune[1],
+                onTuneChanged: { viewModel.setOscTune(1, $0) },
+                onEditWavetable: { editingOscillator = 1 },
+                unisonBlend: unisonBlendBinding(1)
+            ))
+        case 3:
+            return AnyView(OscillatorSection(
+                title: "OSC 3",
+                isOn: Binding(get: { viewModel.osc3On }, set: { viewModel.setOsc3On($0) }),
+                waveform: Binding(get: { viewModel.osc3WaveForm }, set: { viewModel.setOsc3Waveform($0) }),
+                waveFrame: Binding(get: { viewModel.osc3WaveFrame }, set: { viewModel.setOsc3WaveFrame($0) }),
+                level: Binding(get: { viewModel.osc3Level }, set: { viewModel.setOsc3Level($0) }),
+                pan: Binding(get: { viewModel.osc3Pan }, set: { viewModel.setOsc3Pan($0) }),
+                transpose: Binding(get: { viewModel.osc3Transpose }, set: { viewModel.setOsc3Transpose($0) }),
+                destination: Binding(get: { viewModel.osc3Destination }, set: { viewModel.setOsc3Destination($0) }),
+                unisonVoices: Binding(get: { viewModel.osc3UnisonVoices }, set: { viewModel.setOsc3UnisonVoices($0) }),
+                unisonDetune: Binding(get: { viewModel.osc3UnisonDetune }, set: { viewModel.setOsc3UnisonDetune($0) }),
+                phase: Binding(get: { viewModel.osc3Phase }, set: { viewModel.setOsc3Phase($0) }),
+                spectralMorphType: Binding(get: { viewModel.osc3SpectralMorphType }, set: { viewModel.setOsc3SpectralMorphType($0) }),
+                spectralMorphAmount: Binding(get: { viewModel.osc3SpectralMorphAmount }, set: { viewModel.setOsc3SpectralMorphAmount($0) }),
+                distortionType: Binding(get: { viewModel.osc3DistortionType }, set: { viewModel.setOsc3DistortionType($0) }),
+                distortionAmount: Binding(get: { viewModel.osc3DistortionAmount }, set: { viewModel.setOsc3DistortionAmount($0) }),
+                displayFrames: viewModel.osc3DisplayFrames,
+                wavetableName: viewModel.osc3WavetableName,
+                onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 2) },
+                tuneValue: viewModel.oscTune[2],
+                onTuneChanged: { viewModel.setOscTune(2, $0) },
+                onEditWavetable: { editingOscillator = 2 },
+                unisonBlend: unisonBlendBinding(2),
+                directOut: osc3DirectOutBinding
+            ))
+        default:
+            return AnyView(OscillatorSection(
+                title: "OSC 1",
+                isOn: Binding(get: { viewModel.osc1On }, set: { viewModel.setOsc1On($0) }),
+                waveform: Binding(get: { viewModel.osc1WaveForm }, set: { viewModel.setOsc1Waveform($0) }),
+                waveFrame: Binding(get: { viewModel.osc1WaveFrame }, set: { viewModel.setOsc1WaveFrame($0) }),
+                level: Binding(get: { viewModel.osc1Level }, set: { viewModel.setOsc1Level($0) }),
+                pan: Binding(get: { viewModel.osc1Pan }, set: { viewModel.setOsc1Pan($0) }),
+                transpose: Binding(get: { viewModel.osc1Transpose }, set: { viewModel.setOsc1Transpose($0) }),
+                destination: Binding(get: { viewModel.osc1Destination }, set: { viewModel.setOsc1Destination($0) }),
+                unisonVoices: Binding(get: { viewModel.osc1UnisonVoices }, set: { viewModel.setOsc1UnisonVoices($0) }),
+                unisonDetune: Binding(get: { viewModel.osc1UnisonDetune }, set: { viewModel.setOsc1UnisonDetune($0) }),
+                phase: Binding(get: { viewModel.osc1Phase }, set: { viewModel.setOsc1Phase($0) }),
+                spectralMorphType: Binding(get: { viewModel.osc1SpectralMorphType }, set: { viewModel.setOsc1SpectralMorphType($0) }),
+                spectralMorphAmount: Binding(get: { viewModel.osc1SpectralMorphAmount }, set: { viewModel.setOsc1SpectralMorphAmount($0) }),
+                distortionType: Binding(get: { viewModel.osc1DistortionType }, set: { viewModel.setOsc1DistortionType($0) }),
+                distortionAmount: Binding(get: { viewModel.osc1DistortionAmount }, set: { viewModel.setOsc1DistortionAmount($0) }),
+                displayFrames: viewModel.osc1DisplayFrames,
+                wavetableName: viewModel.osc1WavetableName,
+                onWavetableLoaded: { viewModel.loadWavetable(from: $0, oscillatorIndex: 0) },
+                tuneValue: viewModel.oscTune[0],
+                onTuneChanged: { viewModel.setOscTune(0, $0) },
+                onEditWavetable: { editingOscillator = 0 },
+                unisonBlend: unisonBlendBinding(0)
+            ))
+        }
+    }
+
+    // MARK: EFFECTS
+
+    private var effectsTab: some View {
+        effectsStack
+    }
+
+    /// Existing effects UI + the extra tempo / frequency / distortion-filter panel.
+    private var effectsStack: some View {
+        VStack(spacing: 5) {
+            AUEffectsInterfaceView(engine: viewModel)
+            AUEffectsExtraPanel(engine: viewModel)
+        }
+    }
+
+    private var keyboardHandle: some View {
         HStack {
-            Text("MODULATION MATRIX")
-                .font(.system(size: 11, weight: .black))
-                .foregroundColor(VitalColors.bodyText)
-                .tracking(1)
             Spacer()
-            Text("\(engine.modConnections.count) connections")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(VitalColors.labelText)
-            TextField("Filter…", text: $filterText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 11))
-                .foregroundColor(VitalColors.bodyText)
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .frame(width: 140)
-                .background(VitalColors.widgetBg)
-                .cornerRadius(3)
+            Capsule()
+                .fill(VitalColors.accentDim.opacity(0.28))
+                .frame(width: 28, height: 3)
+            Spacer()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(VitalColors.bodyHeading)
-    }
-
-    private var columnLabels: some View {
-        HStack(spacing: 6) {
-            Text("BYP").frame(width: 28)
-            Text("SOURCE").frame(width: 120, alignment: .leading)
-            Text("±").frame(width: 28)
-            Text("ST").frame(width: 28)
-            Text("MORPH").frame(width: 52)
-            Text("AMOUNT").frame(maxWidth: .infinity)
-            Text("DESTINATION").frame(maxWidth: .infinity, alignment: .leading)
-            Text("").frame(width: 28)
-        }
-        .font(.system(size: 8, weight: .bold))
-        .foregroundColor(VitalColors.labelText)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 5)
+        .frame(height: 10)
         .background(VitalColors.headerBg)
-    }
-
-    private var addBar: some View {
-        HStack(spacing: 8) {
-            Picker("SRC", selection: $addSource) {
-                ForEach(sources, id: \.self) { Text(Self.shortName($0)).tag($0) }
-            }
-            .pickerStyle(.menu)
-            .frame(maxWidth: .infinity)
-
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(VitalColors.labelText)
-
-            Picker("DST", selection: $addDest) {
-                ForEach(destinations, id: \.self) { Text(Self.shortName($0)).tag($0) }
-            }
-            .pickerStyle(.menu)
-            .frame(maxWidth: .infinity)
-
-            Button {
-                filterText = ""   // a filter must not hide the new row
-                engine.addModulation(source: addSource, destination: addDest, amount: 0.5)
-                scrollTarget = addSource + ">" + addDest
-            } label: {
-                Text("ADD")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(VitalColors.modTeal)
-                    .cornerRadius(4)
-            }.buttonStyle(.plain)
-        }
-        .padding(10)
-        .background(VitalColors.bodyHeading)
-    }
-
-    static func shortName(_ name: String) -> String {
-        name.replacingOccurrences(of: "macro_control_", with: "macro_")
-            .replacingOccurrences(of: "oscillator_", with: "osc_")
-    }
-
-    static let fallbackSources = [
-        "env_1","env_2","env_3","env_4","env_5","env_6",
-        "lfo_1","lfo_2","lfo_3","lfo_4","lfo_5","lfo_6","lfo_7","lfo_8",
-        "random_1","random_2","random_3","random_4",
-        "macro_control_1","macro_control_2","macro_control_3","macro_control_4",
-        "note","velocity","mod_wheel","pitch_wheel","aftertouch","lift","note_in_octave","slide"
-    ]
-
-    static let fallbackDestinations = [
-        "filter_1_cutoff","filter_1_resonance","filter_1_drive","filter_1_blend",
-        "filter_2_cutoff","filter_2_resonance","filter_2_drive","filter_2_blend",
-        "osc_1_level","osc_2_level","osc_3_level",
-        "osc_1_pan","osc_2_pan","osc_3_pan",
-        "osc_1_wave_frame","osc_2_wave_frame","osc_3_wave_frame",
-        "osc_1_transpose","osc_2_transpose","osc_3_transpose",
-        "osc_1_tune","osc_2_tune","osc_3_tune",
-        "osc_1_unison_detune","osc_2_unison_detune","osc_3_unison_detune",
-        "osc_1_phase","osc_2_phase","osc_3_phase",
-        "osc_1_spectral_morph_amount","osc_2_spectral_morph_amount","osc_3_spectral_morph_amount",
-        "osc_1_distortion_amount","osc_2_distortion_amount","osc_3_distortion_amount",
-        "sample_level","sample_pan","sample_transpose",
-        "volume","env_1_attack","env_1_decay","env_1_sustain","env_1_release",
-        "lfo_1_frequency","lfo_2_frequency","macro_control_1","macro_control_2",
-        "reverb_dry_wet","delay_dry_wet","chorus_dry_wet","flanger_dry_wet","phaser_dry_wet",
-        "distortion_drive","filter_fx_cutoff","eq_low_gain","eq_band_gain","eq_high_gain"
-    ]
-}
-
-// MARK: - Integer amount field (-100…+100, tap to type)
-
-private struct AUModAmountField: View {
-    /// Engine-side UI amount in -1…1.
-    let amount: Float
-    /// Called with the new amount already divided by 100.0 (-1…1).
-    let onCommit: (Float) -> Void
-
-    @State private var editing = false
-    @State private var text = ""
-    @FocusState private var focused: Bool
-
-    private var intValue: Int { Int((amount * 100).rounded()) }
-
-    private var displayText: String {
-        intValue > 0 ? "+\(intValue)" : "\(intValue)"
-    }
-
-    var body: some View {
-        Group {
-            if editing {
-                TextField("", text: $text)
-                    .focused($focused)
-                    .multilineTextAlignment(.center)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(VitalColors.modTeal)
-                    .frame(width: 54, height: 16)
-                    .background(VitalColors.bodyHeading)
-                    .cornerRadius(3)
-                    #if os(iOS)
-                    .keyboardType(.numbersAndPunctuation)
-                    #endif
-                    .onSubmit { commit() }
-                    .onChange(of: focused) { isFocused in
-                        if !isFocused && editing { commit() }
-                    }
-            } else {
-                Text(displayText)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundColor(VitalColors.labelText)
-                    .frame(width: 54, height: 16)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        text = "\(intValue)"
-                        editing = true
-                        DispatchQueue.main.async { focused = true }
-                    }
-            }
-        }
-    }
-
-    private func commit() {
-        guard editing else { return }
-        editing = false
-        focused = false
-        let cleaned = text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        guard let typed = Float(cleaned) else { return }
-        let clamped = min(100, max(-100, typed.rounded()))
-        onCommit(clamped / 100.0)
-    }
-}
-
-// MARK: - Connection row
-
-private struct AUModMatrixRow: View {
-    @ObservedObject var engine: VitalAUViewModel
-    let connection: ModConnection
-
-    private var live: ModConnection {
-        engine.modConnections.first(where: {
-            $0.source == connection.source && $0.destination == connection.destination
-        }) ?? connection
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            // Bypass
-            Button {
-                engine.setModulationBypass(source: live.source, destination: live.destination, !live.bypass)
-            } label: {
-                Circle()
-                    .fill(live.bypass ? VitalColors.powerOff : VitalColors.modTeal)
-                    .frame(width: 10, height: 10)
-                    .shadow(color: live.bypass ? .clear : VitalColors.modTeal.opacity(0.55), radius: 3)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 28)
-
-            Text(AUModMatrixView.shortName(live.source))
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundColor(VitalColors.modTeal)
-                .frame(width: 120, alignment: .leading)
-                .lineLimit(1).minimumScaleFactor(0.65)
-
-            // Bipolar
-            Button {
-                engine.setModulationBipolar(source: live.source, destination: live.destination, !live.bipolar)
-            } label: {
-                Text("±")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(live.bipolar ? .black : VitalColors.labelText)
-                    .frame(width: 26, height: 22)
-                    .background(live.bipolar ? VitalColors.modTeal : VitalColors.bodyHeading)
-                    .cornerRadius(3)
-            }.buttonStyle(.plain)
-
-            // Stereo
-            Button {
-                engine.setModulationStereo(source: live.source, destination: live.destination, !live.stereo)
-            } label: {
-                Text("ST")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(live.stereo ? .black : VitalColors.labelText)
-                    .frame(width: 26, height: 22)
-                    .background(live.stereo ? VitalColors.accent : VitalColors.bodyHeading)
-                    .cornerRadius(3)
-            }.buttonStyle(.plain)
-
-            // Morph / power
-            VitalKnob(label: "", value: Binding(
-                get: { (live.power + 1) * 0.5 },
-                set: { engine.setModulationPower(source: live.source, destination: live.destination, $0 * 2 - 1) }
-            ), size: 28, color: VitalColors.warmOrange)
-            .frame(width: 52)
-
-            // Amount: Serum-style integer scale -100…+100 (engine gets value / 100)
-            VStack(spacing: 2) {
-                Slider(value: Binding(
-                    get: { Double((live.amount * 100).rounded()) },
-                    set: { engine.updateModulation(source: live.source, destination: live.destination,
-                                                   amount: Float($0.rounded()) / 100.0) }
-                ), in: -100...100, step: 1)
-                .accentColor(VitalColors.modTeal)
-                AUModAmountField(amount: live.amount) { newAmount in
-                    engine.updateModulation(source: live.source, destination: live.destination, amount: newAmount)
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-            Text(AUModMatrixView.shortName(live.destination))
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundColor(VitalColors.accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(1).minimumScaleFactor(0.65)
-
-            Button {
-                engine.removeModulation(source: live.source, destination: live.destination)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(VitalColors.labelText)
-                    .frame(width: 26, height: 22)
-                    .background(VitalColors.bodyHeading)
-                    .cornerRadius(3)
-            }.buttonStyle(.plain)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(VitalColors.widgetBg)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(VitalColors.panelEdge, lineWidth: 1))
-        )
-        .opacity(live.bypass ? 0.45 : 1)
-    }
-}
-
-// MARK: - Extra FX panel (tempo / frequency / distortion filter)
-
-struct AUEffectsExtraPanel: View {
-    @ObservedObject var engine: VitalAUViewModel
-
-    var body: some View {
-        sectionChrome {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 0) {
-                    delayBlock
-                    Divider().background(Color.white.opacity(0.08))
-                    modulationFxBlock
-                    Divider().background(Color.white.opacity(0.08))
-                    compressorModeBlock
-                    Divider().background(Color.white.opacity(0.08))
-                    distortionFilterBlock
-                }
-            }
-        }
-    }
-
-    private func header(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 9, weight: .bold)).tracking(1.0)
-            .foregroundColor(color)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(VitalColors.bodyHeading)
-    }
-
-    private var delayBlock: some View {
-        VStack(spacing: 0) {
-            header("DELAY TEMPO", color: VitalColors.fxDelay)
-            VStack(spacing: 6) {
-                tempoStepper(label: "MAIN", names: VitalAUViewModel.tempoNames,
-                             value: engine.delayTempo, color: VitalColors.fxDelay) {
-                    engine.setDelayTempo($0)
-                }
-                tempoStepper(label: "AUX", names: VitalAUViewModel.tempoNames,
-                             value: engine.delayAuxTempo, color: VitalColors.fxDelay) {
-                    engine.setDelayAuxTempo($0)
-                }
-            }
-            .padding(8)
-        }
-        .frame(width: 150)
-    }
-
-    private var modulationFxBlock: some View {
-        VStack(spacing: 0) {
-            header("FLANGER / PHASER", color: VitalColors.fxFlanger)
-            HStack(spacing: 14) {
-                VitalKnob(label: "FLG FREQ", value: Binding(
-                    get: { engine.flangerFrequency }, set: { engine.setFlangerFrequency($0) }
-                ), size: 34, color: VitalColors.fxFlanger, modDestination: "flanger_frequency")
-                VitalKnob(label: "PHS FREQ", value: Binding(
-                    get: { engine.phaserFrequency }, set: { engine.setPhaserFrequency($0) }
-                ), size: 34, color: VitalColors.fxPhaser, modDestination: "phaser_frequency")
-            }
-            .padding(8)
-        }
-        .frame(width: 140)
-    }
-
-    private var compressorModeBlock: some View {
-        VStack(spacing: 0) {
-            header("COMPRESSOR MODE", color: VitalColors.fxCompressor)
-            VStack(spacing: 4) {
-                compressorModeButton("SINGLE", selected: engine.compressorBands == 3) {
-                    engine.setCompressorMode(multibandOTT: false)
-                }
-                compressorModeButton("MULTIBAND (OTT)", selected: engine.compressorBands == 0) {
-                    engine.setCompressorMode(multibandOTT: true)
-                }
-            }
-            .padding(8)
-        }
-        .frame(width: 130)
-    }
-
-    private func compressorModeButton(_ title: String, selected: Bool,
-                                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 8, weight: .bold))
-                .foregroundColor(selected ? .black : VitalColors.labelText)
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                .background(selected ? VitalColors.fxCompressor : VitalColors.bodyHeading)
-                .cornerRadius(2)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var distortionFilterBlock: some View {
-        VStack(spacing: 0) {
-            header("DISTORTION FILTER", color: VitalColors.fxDistortion)
-            HStack(spacing: 12) {
-                VStack(spacing: 2) {
-                    ForEach(Array(VitalAUViewModel.distortionFilterOrderNames.enumerated()), id: \.offset) { idx, name in
-                        Button { engine.setDistortionFilterOrder(idx) } label: {
-                            Text(name)
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(engine.distortionFilterOrder == idx ? .black : VitalColors.labelText)
-                                .frame(width: 38, height: 18)
-                                .background(engine.distortionFilterOrder == idx ? VitalColors.fxDistortion : VitalColors.bodyHeading)
-                                .cornerRadius(2)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                VitalKnob(label: "CUTOFF", value: Binding(
-                    get: { engine.distortionFilterCutoff }, set: { engine.setDistortionFilterCutoff($0) }
-                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_cutoff")
-                VitalKnob(label: "RES", value: Binding(
-                    get: { engine.distortionFilterResonance }, set: { engine.setDistortionFilterResonance($0) }
-                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_resonance")
-                VitalKnob(label: "BLEND", value: Binding(
-                    get: { engine.distortionFilterBlend }, set: { engine.setDistortionFilterBlend($0) }
-                ), size: 34, color: VitalColors.fxDistortion, modDestination: "distortion_filter_blend")
-            }
-            .padding(8)
-            .opacity(engine.distortionFilterOrder == 0 ? 0.55 : 1)
-        }
-        .frame(width: 260)
-    }
-}
-
-// MARK: - Preset Model
-
-// MARK: - Imported Preset (mirrors VitalbankImporter in standalone target)
-
-struct ImportedPreset: Identifiable, Codable, Equatable {
-    let id: UUID
-    let name: String
-    let bankName: String
-    let relativePath: String   // relative to importedPresetsDirectory
-
-    init(name: String, bankName: String, relativePath: String) {
-        self.id = UUID()
-        self.name = name
-        self.bankName = bankName
-        self.relativePath = relativePath
-    }
-
-    var url: URL {
-        AUVitalbankImporter.importedPresetsDirectory.appendingPathComponent(relativePath)
-    }
-}
-
-enum AUVitalbankImporter {
-
-    static var importedPresetsDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir  = docs.appendingPathComponent("ImportedPresets", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    static func importBank(from bankURL: URL) throws -> [ImportedPreset] {
-        let bankName = bankURL.deletingPathExtension().lastPathComponent
-        let bankDir  = importedPresetsDirectory.appendingPathComponent(bankName, isDirectory: true)
-        let tmpDir   = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let extracted = try ZipExtractor.extractZip(bankURL, toDirectory: tmpDir, fileExtension: "vital")
-        guard !extracted.isEmpty else {
-            throw NSError(domain: "AUVitalbankImporter", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "No .vital presets found in this bank"])
-        }
-        try FileManager.default.createDirectory(at: bankDir, withIntermediateDirectories: true)
-        var imported: [ImportedPreset] = []
-        for srcURL in extracted {
-            let destURL = bankDir.appendingPathComponent(srcURL.lastPathComponent)
-            try? FileManager.default.removeItem(at: destURL)
-            try FileManager.default.copyItem(at: srcURL, to: destURL)
-            imported.append(ImportedPreset(
-                name: srcURL.deletingPathExtension().lastPathComponent,
-                bankName: bankName,
-                relativePath: "\(bankName)/\(srcURL.lastPathComponent)"))
-        }
-        return imported.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
-
-    static func importFolder(from folderURL: URL) throws -> [ImportedPreset] {
-        let fm         = FileManager.default
-        let folderName = folderURL.lastPathComponent
-        var results:          [ImportedPreset] = []
-        var processedPackDirs = Set<String>()
-        guard let enumerator = fm.enumerator(at: folderURL,
-                                              includingPropertiesForKeys: [.isDirectoryKey],
-                                              options: .skipsHiddenFiles) else {
-            throw NSError(domain: "AUVitalbankImporter", code: -3,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not read folder"])
-        }
-        for case let item as URL in enumerator {
-            guard item.pathExtension.lowercased() == "vital" else { continue }
-            let parentDir  = item.deletingLastPathComponent()
-            let parentName = parentDir.lastPathComponent
-            let bankName: String
-            let packDir:  URL
-            if parentName.localizedCaseInsensitiveCompare("Presets") == .orderedSame {
-                let gp = parentDir.deletingLastPathComponent()
-                bankName = gp.lastPathComponent == folderName ? folderName : gp.lastPathComponent
-                packDir  = gp
-            } else {
-                bankName = parentName == folderName ? folderName : parentName
-                packDir  = parentDir
-            }
-            if !processedPackDirs.contains(packDir.path) {
-                processedPackDirs.insert(packDir.path)
-                copyAuxFolders(from: packDir, toBankNamed: bankName, fm: fm)
-            }
-            let bankDir = importedPresetsDirectory.appendingPathComponent(bankName, isDirectory: true)
-            try fm.createDirectory(at: bankDir, withIntermediateDirectories: true)
-            let dest = bankDir.appendingPathComponent(item.lastPathComponent)
-            try? fm.removeItem(at: dest)
-            try fm.copyItem(at: item, to: dest)
-            results.append(ImportedPreset(
-                name: item.deletingPathExtension().lastPathComponent,
-                bankName: bankName,
-                relativePath: "\(bankName)/\(item.lastPathComponent)"))
-        }
-        guard !results.isEmpty else {
-            throw NSError(domain: "AUVitalbankImporter", code: -4,
-                          userInfo: [NSLocalizedDescriptionKey: "No .vital presets found in folder"])
-        }
-        return results.sorted {
-            $0.bankName == $1.bankName
-                ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                : $0.bankName.localizedCaseInsensitiveCompare($1.bankName) == .orderedAscending
-        }
-    }
-
-    private static func copyAuxFolders(from packDir: URL, toBankNamed bankName: String,
-                                       fm: FileManager) {
-        for subfolder in ["Wavetables", "Samples"] {
-            let src = packDir.appendingPathComponent(subfolder)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            let dest = importedPresetsDirectory
-                .appendingPathComponent(bankName)
-                .appendingPathComponent(subfolder)
-            try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            let items = (try? fm.contentsOfDirectory(at: src,
-                                                     includingPropertiesForKeys: nil,
-                                                     options: .skipsHiddenFiles)) ?? []
-            for file in items {
-                let fileDest = dest.appendingPathComponent(file.lastPathComponent)
-                try? fm.removeItem(at: fileDest)
-                try? fm.copyItem(at: file, to: fileDest)
-            }
-        }
-    }
-}
-
-// MARK: - Navigation entry (custom preset or imported .vital)
-
-enum AUNavEntry {
-    case custom(VitalPreset)
-    case imported(ImportedPreset)
-    var name: String {
-        switch self {
-        case .custom(let p):   return p.name
-        case .imported(let p): return p.name
-        }
-    }
-}
-
-// MARK: -
-
-struct VitalPreset: Codable, Identifiable {
-    var id: UUID = UUID()
-    var name: String
-    var category: String = "Custom"
-
-    // Oscillators
-    var osc1On: Bool = true;     var osc1Level: Float = 1.0;   var osc1Pan: Float = 0.5
-    var osc1Transpose: Float = 0; var osc1WaveForm: Int = 0
-
-    var osc2On: Bool = false;    var osc2Level: Float = 0.0;   var osc2Pan: Float = 0.5
-    var osc2Transpose: Float = 0; var osc2WaveForm: Int = 0
-
-    var osc3On: Bool = false;    var osc3Level: Float = 0.0;   var osc3Pan: Float = 0.5
-    var osc3Transpose: Float = 0; var osc3WaveForm: Int = 0
-
-    // Filter 1
-    var filterCutoff: Float = 100; var filterResonance: Float = 0.5
-    var filterDrive: Float = 0;    var filterModel: Int = 0
-
-    // Filter 2
-    var filter2On: Bool = false
-    var filter2Cutoff: Float = 100; var filter2Resonance: Float = 0.5
-    var filter2Drive: Float = 0;    var filter2Model: Int = 0
-
-    // OSC → filter routing (0=F1, 1=F2, 2=Both)
-    var osc1FilterRoute: Int = 0
-    var osc2FilterRoute: Int = 0
-    var osc3FilterRoute: Int = 0
-
-    // Envelopes
-    var env1Attack: Float = 0.003; var env1Decay: Float = 0.25
-    var env1Sustain: Float = 0.70; var env1Release: Float = 0.40
-
-    var env2Attack: Float = 0.003; var env2Decay: Float = 0.40
-    var env2Sustain: Float = 0.0;  var env2Release: Float = 0.30
-
-    // LFO
-    var lfo1Rate: Float = 0.25
-    var lfo1Amount: Float = 0.0
-    var lfo1Target: Int = 0
-
-    // FX
-    var reverbMix: Float = 0.0;  var delayMix: Float = 0.0
-    var chorusMix: Float = 0.0;  var distortionMix: Float = 0.0
-
-    // Voice
-    var legato: Bool  = false
-    var glide:  Float = 0.0
-
-    // Master
-    var masterVolume: Float = 0.8601
-}
-
-// MARK: - Preset Styles
-
-enum PresetStyle: String, CaseIterable, Identifiable {
-    case pad = "Pad"
-    case lead = "Lead"
-    case bass = "Bass"
-    case pluck = "Pluck"
-    case keys = "Keys"
-    case ambient = "Ambient"
-    case arp = "Arp"
-    case brass = "Brass"
-
-    var id: String { rawValue }
-
-    var emoji: String {
-        switch self {
-        case .pad:     return "🌊"
-        case .lead:    return "🎵"
-        case .bass:    return "🔊"
-        case .pluck:   return "✨"
-        case .keys:    return "🎹"
-        case .ambient: return "🌌"
-        case .arp:     return "⚡️"
-        case .brass:   return "🎺"
-        }
-    }
-}
-
-// MARK: - Preset Manager
-
-@MainActor
-final class PresetManager: ObservableObject {
-    @Published var presets: [VitalPreset] = []
-    @Published var importedPresets: [ImportedPreset] = []
-
-    private let storageURL: URL = {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("vitalsynth_presets.json")
-    }()
-
-    private let importedStorageURL: URL = {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("vitalsynth_imported_index.json")
-    }()
-
-    init() { loadFromDisk(); loadImportedFromDisk() }
-
-    func save(_ preset: VitalPreset) {
-        if let idx = presets.firstIndex(where: { $0.id == preset.id }) {
-            presets[idx] = preset
-        } else {
-            presets.insert(preset, at: 0)
-        }
-        persist()
-    }
-
-    func delete(at offsets: IndexSet) {
-        presets.remove(atOffsets: offsets)
-        persist()
-    }
-
-    func delete(_ preset: VitalPreset) {
-        presets.removeAll { $0.id == preset.id }
-        persist()
-    }
-
-    func exportData() -> Data? {
-        try? JSONEncoder().encode(presets)
-    }
-
-    func importData(_ data: Data) {
-        guard let decoded = try? JSONDecoder().decode([VitalPreset].self, from: data) else { return }
-        for preset in decoded where !presets.contains(where: { $0.id == preset.id }) {
-            presets.append(preset)
-        }
-        persist()
-    }
-
-    // MARK: Imported bank/folder presets
-
-    var importedBankNames: [String] {
-        var seen = Set<String>()
-        var names: [String] = []
-        for p in importedPresets where seen.insert(p.bankName).inserted { names.append(p.bankName) }
-        return names
-    }
-
-    func loadImportedFromDisk() {
-        guard let data = try? Data(contentsOf: importedStorageURL),
-              let decoded = try? JSONDecoder().decode([ImportedPreset].self, from: data)
-        else { return }
-        importedPresets = decoded.filter { FileManager.default.fileExists(atPath: $0.url.path) }
-    }
-
-    func persistImported() {
-        if let data = try? JSONEncoder().encode(importedPresets) {
-            try? data.write(to: importedStorageURL, options: .atomic)
-        }
-    }
-
-    func importBank(from bankURL: URL) async throws -> Int {
-        let newPresets = try await Task.detached(priority: .userInitiated) {
-            try AUVitalbankImporter.importBank(from: bankURL)
-        }.value
-        let existing = Set(importedPresets.map(\.relativePath))
-        let toAdd = newPresets.filter { !existing.contains($0.relativePath) }
-        importedPresets.append(contentsOf: toAdd)
-        persistImported()
-        return toAdd.count
-    }
-
-    func importFolder(from folderURL: URL) async throws -> Int {
-        let newPresets = try await Task.detached(priority: .userInitiated) {
-            try AUVitalbankImporter.importFolder(from: folderURL)
-        }.value
-        let existing = Set(importedPresets.map(\.relativePath))
-        let toAdd = newPresets.filter { !existing.contains($0.relativePath) }
-        importedPresets.append(contentsOf: toAdd)
-        persistImported()
-        return toAdd.count
-    }
-
-    func deleteImported(_ preset: ImportedPreset) {
-        importedPresets.removeAll { $0.id == preset.id }
-        persistImported()
-    }
-
-    func randomPreset(style: PresetStyle) -> VitalPreset {
-        var p = VitalPreset(name: randomName(), category: style.rawValue)
-        configure(&p, style: style)
-        return p
-    }
-
-    private func persist() {
-        if let data = try? JSONEncoder().encode(presets) {
-            try? data.write(to: storageURL, options: .atomic)
-        }
-    }
-
-    private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode([VitalPreset].self, from: data)
-        else { return }
-        presets = decoded
-    }
-
-    private static let adjectives = [
-        "Dark", "Bright", "Warm", "Cold", "Deep", "Shimmer", "Lush", "Raw",
-        "Hollow", "Silky", "Punchy", "Dreamy", "Rich", "Airy", "Stark",
-        "Glassy", "Velvety", "Hazy", "Crisp", "Distant"
-    ]
-    private static let nouns = [
-        "Horizon", "Cascade", "Dusk", "Nova", "Vapor", "Drift", "Pulse",
-        "Aurora", "Shadow", "Crystal", "Mist", "Storm", "Tide", "Echo",
-        "Bloom", "Veil", "Ember", "Wave", "Current", "Prism"
-    ]
-
-    private func randomName() -> String {
-        (Self.adjectives.randomElement() ?? "Deep") + " " + (Self.nouns.randomElement() ?? "Echo")
-    }
-
-    private func rnd(_ lo: Float, _ hi: Float) -> Float { Float.random(in: lo...hi) }
-    private func pick<T>(_ items: [T]) -> T { items.randomElement()! }
-
-    private func configure(_ p: inout VitalPreset, style: PresetStyle) {
-        p.osc1On    = true
-        p.osc1Level = rnd(0.7, 1.0)
-        p.osc1Pan   = rnd(0.42, 0.58)
-        p.masterVolume = 0.8601
-
-        // New field defaults (overridden per style below)
-        p.filter2On = false
-        p.filter2Cutoff = 100; p.filter2Resonance = 0.5; p.filter2Drive = 0; p.filter2Model = 0
-        p.osc1FilterRoute = 0; p.osc2FilterRoute = 0; p.osc3FilterRoute = 0
-        p.lfo1Amount = 0.0; p.lfo1Target = 0
-
-        switch style {
-        case .pad:
-            p.osc1WaveForm    = pick([0, 1, 2])
-            p.osc2On          = true
-            p.osc2Level       = rnd(0.4, 0.8)
-            p.osc2Pan         = 1.0 - p.osc1Pan
-            p.osc2Transpose   = rnd(-7, 7)
-            p.osc2WaveForm    = pick([1, 2])
-            p.filterCutoff    = rnd(80, 120)
-            p.filterResonance = rnd(0.1, 0.35)
-            p.env1Attack      = rnd(0.25, 0.80)
-            p.env1Decay       = rnd(0.20, 0.60)
-            p.env1Sustain     = rnd(0.55, 0.90)
-            p.env1Release     = rnd(0.50, 1.0)
-            p.reverbMix       = rnd(0.30, 0.65)
-            p.chorusMix       = rnd(0.10, 0.40)
-            p.filter2On       = Bool.random()
-            if p.filter2On {
-                p.osc2FilterRoute  = 1
-                p.filter2Cutoff    = rnd(70, 110)
-                p.filter2Resonance = rnd(0.0, 0.3)
-            }
-            p.lfo1Rate = rnd(0.05, 0.20); p.lfo1Target = 0; p.lfo1Amount = rnd(0.10, 0.30)
-        case .lead:
-            p.osc1WaveForm    = pick([0, 3])
-            p.osc2On          = Bool.random()
-            p.osc2Level       = rnd(0.0, 0.30)
-            p.osc2Transpose   = Float(pick([0, 7, 12]))
-            p.filterCutoff    = rnd(70, 110)
-            p.filterResonance = rnd(0.25, 0.55)
-            p.filterDrive     = rnd(0.0, 0.3)
-            p.env1Attack      = rnd(0.001, 0.03)
-            p.env1Decay       = rnd(0.10, 0.40)
-            p.env1Sustain     = rnd(0.35, 0.75)
-            p.env1Release     = rnd(0.10, 0.40)
-            p.distortionMix   = rnd(0.0, 0.2)
-            p.lfo1Rate = rnd(0.15, 0.50); p.lfo1Target = 0; p.lfo1Amount = rnd(0.10, 0.35)
-        case .bass:
-            p.osc1WaveForm    = pick([0, 3])
-            p.osc1Transpose   = Float(pick([-24, -12, -12]))
-            p.osc2On          = Bool.random()
-            p.osc2Level       = rnd(0.0, 0.5)
-            p.osc2Transpose   = p.osc1Transpose + Float(pick([0, 12]))
-            p.osc2WaveForm    = pick([0, 3])
-            p.filterCutoff    = rnd(30, 75)
-            p.filterResonance = rnd(0.25, 0.65)
-            p.filterDrive     = rnd(0.0, 0.4)
-            p.env1Attack      = rnd(0.001, 0.01)
-            p.env1Decay       = rnd(0.10, 0.35)
-            p.env1Sustain     = rnd(0.0, 0.40)
-            p.env1Release     = rnd(0.05, 0.25)
-            p.distortionMix   = rnd(0.0, 0.35)
-            p.filter2On = Bool.random()
-            if p.filter2On && p.osc2On {
-                p.osc2FilterRoute  = 1
-                p.filter2Cutoff    = rnd(60, 90)
-                p.filter2Resonance = rnd(0.1, 0.4)
-            }
-            p.lfo1Rate = rnd(0.25, 1.0); p.lfo1Target = 4; p.lfo1Amount = rnd(0.0, 0.15)
-        case .pluck:
-            p.osc1WaveForm    = pick([0, 1, 2])
-            p.filterCutoff    = rnd(60, 100)
-            p.filterResonance = rnd(0.1, 0.4)
-            p.env1Attack      = 0.001
-            p.env1Decay       = rnd(0.08, 0.35)
-            p.env1Sustain     = 0.0
-            p.env1Release     = rnd(0.05, 0.25)
-            p.reverbMix       = rnd(0.0, 0.3)
-            p.delayMix        = rnd(0.0, 0.25)
-            p.lfo1Rate = rnd(0.10, 0.30); p.lfo1Target = 0; p.lfo1Amount = rnd(0.0, 0.10)
-        case .keys:
-            p.osc1WaveForm    = pick([0, 1, 2, 3])
-            p.osc2On          = Bool.random()
-            p.osc2Level       = rnd(0.0, 0.4)
-            p.osc2Transpose   = Float(pick([0, 12]))
-            p.filterCutoff    = rnd(80, 115)
-            p.filterResonance = rnd(0.1, 0.4)
-            p.env1Attack      = rnd(0.001, 0.05)
-            p.env1Decay       = rnd(0.20, 0.80)
-            p.env1Sustain     = rnd(0.40, 0.70)
-            p.env1Release     = rnd(0.30, 0.80)
-            p.reverbMix       = rnd(0.0, 0.25)
-            p.filter2On = Bool.random()
-            if p.filter2On {
-                p.filter2Cutoff    = rnd(85, 120)
-                p.filter2Resonance = rnd(0.0, 0.25)
-            }
-            p.lfo1Rate = rnd(0.10, 0.30); p.lfo1Target = 0; p.lfo1Amount = rnd(0.0, 0.20)
-        case .ambient:
-            p.osc1WaveForm    = pick([1, 2])
-            p.osc2On          = true
-            p.osc2Level       = rnd(0.5, 0.9)
-            p.osc2Pan         = 1.0 - p.osc1Pan
-            p.osc2Transpose   = rnd(-5, 5)
-            p.osc2WaveForm    = pick([1, 2])
-            p.osc3On          = Bool.random()
-            p.osc3Level       = rnd(0.2, 0.6)
-            p.osc3Transpose   = rnd(-7, 7)
-            p.filterCutoff    = rnd(85, 125)
-            p.filterResonance = rnd(0.0, 0.25)
-            p.env1Attack      = rnd(0.50, 1.0)
-            p.env1Decay       = rnd(0.40, 0.90)
-            p.env1Sustain     = rnd(0.65, 1.0)
-            p.env1Release     = rnd(0.60, 1.0)
-            p.reverbMix       = rnd(0.50, 0.85)
-            p.chorusMix       = rnd(0.20, 0.55)
-            p.delayMix        = rnd(0.0, 0.35)
-            p.filter2On       = true
-            p.osc1FilterRoute = 0; p.osc2FilterRoute = 1
-            p.osc3FilterRoute = p.osc3On ? 2 : 0
-            p.filter2Cutoff   = rnd(80, 120); p.filter2Resonance = rnd(0.0, 0.20)
-            p.lfo1Rate = rnd(0.03, 0.12); p.lfo1Target = pick([0, 1]); p.lfo1Amount = rnd(0.20, 0.50)
-        case .arp:
-            p.osc1WaveForm    = pick([0, 3])
-            p.osc2On          = Bool.random()
-            p.osc2Level       = rnd(0.0, 0.5)
-            p.osc2Transpose   = Float(pick([7, 12, 24]))
-            p.filterCutoff    = rnd(60, 100)
-            p.filterResonance = rnd(0.30, 0.65)
-            p.env1Attack      = 0.001
-            p.env1Decay       = rnd(0.05, 0.20)
-            p.env1Sustain     = rnd(0.0, 0.40)
-            p.env1Release     = rnd(0.05, 0.20)
-            p.delayMix        = rnd(0.20, 0.55)
-            p.lfo1Rate = rnd(0.25, 0.80); p.lfo1Target = 0; p.lfo1Amount = rnd(0.25, 0.50)
-        case .brass:
-            p.osc1WaveForm    = 0
-            p.osc2On          = true
-            p.osc2Level       = rnd(0.4, 0.8)
-            p.osc2Transpose   = rnd(-2, 2)
-            p.osc2WaveForm    = 0
-            p.filterCutoff    = rnd(85, 118)
-            p.filterResonance = rnd(0.20, 0.50)
-            p.filterDrive     = rnd(0.1, 0.5)
-            p.env1Attack      = rnd(0.03, 0.15)
-            p.env1Decay       = rnd(0.10, 0.35)
-            p.env1Sustain     = rnd(0.60, 0.85)
-            p.env1Release     = rnd(0.10, 0.40)
-            p.distortionMix   = rnd(0.0, 0.25)
-            p.lfo1Rate = rnd(0.30, 0.70); p.lfo1Target = 4; p.lfo1Amount = rnd(0.0, 0.15)
-        }
-    }
-}
-
-// MARK: - FileDocument for preset export
-
-struct PresetExportDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json] }
-    let data: Data
-    init(_ data: Data = Data()) { self.data = data }
-    init(configuration: ReadConfiguration) throws {
-        data = configuration.file.regularFileContents ?? Data()
-    }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
-    }
-}
-
-// MARK: - Save Preset Sheet (iOS 14-compatible TextField dialog)
-
-struct SavePresetSheet: View {
-    @Binding var name: String
-    @Binding var category: String
-    let onSave: (String, String) -> Void
-    @Environment(\.presentationMode) private var presentationMode
-
-    private let categories = PresetStyle.allCases.map(\.rawValue) + ["Custom"]
-
-    var body: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("Preset Name")) {
-                    TextField("Name", text: $name)
-                }
-                Section(header: Text("Category")) {
-                    Picker("Category", selection: $category) {
-                        ForEach(categories, id: \.self) { cat in
-                            let emoji = PresetStyle(rawValue: cat)?.emoji ?? "🎵"
-                            Text("\(emoji)  \(cat)").tag(cat)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                }
-            }
-            .navigationTitle("Save Preset")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(
-                leading: Button("Cancel") {
-                    presentationMode.wrappedValue.dismiss()
-                }.foregroundColor(VitalColors.labelText),
-                trailing: Button("Save") {
-                    onSave(name, category)
-                    presentationMode.wrappedValue.dismiss()
-                }.foregroundColor(VitalColors.accent)
-            )
-        }
-        .navigationViewStyle(.stack)
-        .preferredColorScheme(.dark)
-    }
-}
-
-// MARK: - Preset Sheet (works with VitalAUViewModel)
-
-struct PresetSheet: View {
-    @ObservedObject var manager: PresetManager
-    @ObservedObject var viewModel: VitalAUViewModel
-    @Environment(\.presentationMode) private var presentationMode
-
-    @State private var selectedTab    = 0
-    @State private var selectedStyle: PresetStyle = .pad
-    @State private var saveNameText   = ""
-    @State private var saveCategory   = "Custom"
-    @State private var showSaveSheet  = false
-    @State private var showImport     = false
-    @State private var showExport     = false
-    @State private var exportDoc      = PresetExportDocument()
-    @State private var previewNotes: Set<Int> = []
-    @State private var bankImportResult: String? = nil
-
-    private let previewChord = [60, 64, 67]
-
-    private var totalPresetCount: Int {
-        manager.presets.count + manager.importedPresets.count
-    }
-
-    var body: some View {
-        NavigationView {
-            VStack(spacing: 0) {
-                Picker("", selection: $selectedTab) {
-                    Text("RANDOM").tag(0)
-                    Text(totalPresetCount > 0 ? "SAVED (\(totalPresetCount))" : "SAVED").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .background(VitalColors.headerBg)
-
-                if selectedTab == 0 {
-                    randomTab
-                } else {
-                    savedTab
-                }
-
-                // ── Preview keyboard ─────────────────────────────────────────
-                previewKeyboardStrip
-            }
-            .background(VitalColors.background.ignoresSafeArea())
-            .navigationTitle(totalPresetCount > 0 ? "Presets (\(totalPresetCount))" : "Presets")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(trailing:
-                Button("Done") { presentationMode.wrappedValue.dismiss() }
-                    .foregroundColor(VitalColors.accent)
-            )
-            .sheet(isPresented: $showSaveSheet) {
-                SavePresetSheet(name: $saveNameText, category: $saveCategory) { name, cat in
-                    var preset = viewModel.capturePreset(name: name.isEmpty ? viewModel.currentPatch : name)
-                    preset.category = cat
-                    manager.save(preset)
-                }
-            }
-            .fileExporter(isPresented: $showExport, document: exportDoc,
-                          contentType: .json, defaultFilename: "vital_presets") { _ in }
-            .fileImporter(
-                isPresented: $showImport,
-                allowedContentTypes: [
-                    .json,
-                    UTType(filenameExtension: "vital",     conformingTo: .data) ?? .data,
-                    UTType(filenameExtension: "vitalbank", conformingTo: .data) ?? .data,
-                    .folder
-                ],
-                onCompletion: handleImport
-            )
-            .alert(isPresented: Binding(
-                get: { bankImportResult != nil },
-                set: { if !$0 { bankImportResult = nil } }
-            )) {
-                Alert(title: Text("Import Result"),
-                      message: Text(bankImportResult ?? ""),
-                      dismissButton: .default(Text("OK")) { bankImportResult = nil })
-            }
-        }
-        .navigationViewStyle(.stack)
-        .preferredColorScheme(.dark)
-    }
-
-    private var randomTab: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
-                    spacing: 8
-                ) {
-                    ForEach(PresetStyle.allCases) { style in
-                        Button { selectedStyle = style } label: {
-                            VStack(spacing: 5) {
-                                Text(style.emoji).font(.system(size: 24))
-                                Text(style.rawValue)
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(selectedStyle == style
-                                        ? .black : VitalColors.labelText)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(selectedStyle == style
-                                ? VitalColors.accent : VitalColors.body)
-                            .cornerRadius(10)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal)
-
-                Button {
-                    viewModel.allNotesOff()
-                    previewNotes.removeAll()
-                    let preset = manager.randomPreset(style: selectedStyle)
-                    viewModel.applyPreset(preset)
-                    playPreviewChord()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "dice.fill")
-                        Text("RANDOMIZE")
-                            .font(.system(size: 14, weight: .black)).tracking(1.5)
-                    }
-                    .foregroundColor(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
-                    .background(VitalColors.accent)
-                    .cornerRadius(12)
-                }
-                .padding(.horizontal)
-                .buttonStyle(.plain)
-
-                Button {
-                    saveNameText = viewModel.currentPatch
-                    saveCategory = "Custom"
-                    showSaveSheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "square.and.arrow.down")
-                        Text("Save Current Patch")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(VitalColors.accent)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(VitalColors.body)
-                    .cornerRadius(10)
-                    .overlay(RoundedRectangle(cornerRadius: 10)
-                        .stroke(VitalColors.accent.opacity(0.35), lineWidth: 1))
-                }
-                .padding(.horizontal)
-                .buttonStyle(.plain)
-            }
-            .padding(.vertical, 16)
-        }
-    }
-
-    private var savedTab: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button {
-                    saveNameText = viewModel.currentPatch
-                    saveCategory = "Custom"
-                    showSaveSheet = true
-                } label: {
-                    Label("Save", systemImage: "square.and.arrow.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(VitalColors.accent)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    if let data = manager.exportData() {
-                        exportDoc = PresetExportDocument(data)
-                        showExport = true
-                    }
-                } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(VitalColors.accent)
-                }
-                .buttonStyle(.plain)
-                .disabled(manager.presets.isEmpty)
-
-                Button { showImport = true } label: {
-                    Label("Import", systemImage: "square.and.arrow.down.on.square")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(VitalColors.accent)
-                }
-                .buttonStyle(.plain)
-
-                Button { showImport = true } label: {
-                    Label("Bank", systemImage: "archivebox.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(VitalColors.modTeal)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(VitalColors.bodyHeading)
-
-            if manager.presets.isEmpty && manager.importedPresets.isEmpty {
-                Spacer()
-                VStack(spacing: 14) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 44))
-                        .foregroundColor(VitalColors.labelText.opacity(0.5))
-                    Text("No saved presets yet.\nRandomize something and save it,\nor import a .vitalbank file.")
-                        .multilineTextAlignment(.center)
-                        .font(.system(size: 13))
-                        .foregroundColor(VitalColors.labelText)
-                }
-                Spacer()
-            } else {
-                List {
-                    ForEach(orderedCategories, id: \.self) { cat in
-                        let inCat = manager.presets.filter { $0.category == cat }
-                        if !inCat.isEmpty {
-                            Section(header: categoryHeader(cat)) {
-                                ForEach(inCat) { preset in
-                                    presetRow(preset)
-                                        .listRowBackground(VitalColors.body)
-                                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                                        .contextMenu {
-                                            Button(action: { manager.delete(preset) }) {
-                                                Label("Delete", systemImage: "trash")
-                                            }
-                                        }
-                                }
-                            }
-                        }
-                    }
-                    ForEach(manager.importedBankNames, id: \.self) { bankName in
-                        let inBank = manager.importedPresets.filter { $0.bankName == bankName }
-                        if !inBank.isEmpty {
-                            Section(header: importedBankHeader(bankName)) {
-                                ForEach(inBank) { preset in
-                                    importedPresetRow(preset)
-                                        .listRowBackground(VitalColors.body)
-                                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                                        .contextMenu {
-                                            Button(action: { manager.deleteImported(preset) }) {
-                                                Label("Delete", systemImage: "trash")
-                                            }
-                                        }
-                                }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.plain)
-                .background(VitalColors.background)
-            }
-        }
-    }
-
-    // MARK: - Category helpers
-
-    private var orderedCategories: [String] {
-        let defined = PresetStyle.allCases.map(\.rawValue) + ["Custom"]
-        var seen = Set(defined)
-        var extras: [String] = []
-        for p in manager.presets where !seen.contains(p.category) {
-            seen.insert(p.category); extras.append(p.category)
-        }
-        return defined + extras
-    }
-
-    private func categoryHeader(_ cat: String) -> some View {
-        let emoji = PresetStyle(rawValue: cat)?.emoji ?? "🎵"
-        let count = manager.presets.filter { $0.category == cat }.count
-        return HStack(spacing: 6) {
-            Text(emoji)
-            Text(cat.uppercased())
-                .font(.system(size: 10, weight: .bold)).tracking(1.2)
-                .foregroundColor(VitalColors.labelText)
-            Spacer()
-            Text("\(count)")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(VitalColors.labelText.opacity(0.7))
-        }
-        .textCase(nil)
-    }
-
-    private func importedBankHeader(_ name: String) -> some View {
-        let count = manager.importedPresets.filter { $0.bankName == name }.count
-        return HStack(spacing: 6) {
-            Image(systemName: "archivebox.fill")
-                .font(.system(size: 9))
-                .foregroundColor(VitalColors.modTeal)
-            Text(name.uppercased())
-                .font(.system(size: 10, weight: .bold)).tracking(1.2)
-                .foregroundColor(VitalColors.labelText)
-            Spacer()
-            Text("\(count)")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(VitalColors.modTeal.opacity(0.8))
-        }
-        .textCase(nil)
-    }
-
-    private func importedPresetRow(_ preset: ImportedPreset) -> some View {
-        Button {
-            viewModel.allNotesOff()
-            previewNotes.removeAll()
-            viewModel.loadVitalPreset(from: preset.url)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { playPreviewChord() }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 16))
-                    .foregroundColor(VitalColors.modTeal)
-                    .frame(width: 36)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(preset.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(VitalColors.bodyText)
-                    Text(preset.bankName)
-                        .font(.system(size: 10))
-                        .foregroundColor(VitalColors.labelText)
-                }
-                Spacer()
-                Image(systemName: "play.circle")
-                    .font(.system(size: 16))
-                    .foregroundColor(VitalColors.modTeal.opacity(0.6))
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-        }
-        .buttonStyle(.plain)
-    }
-
-    // Tap to preview — no dismiss. Use "Done" to close.
-    private func presetRow(_ preset: VitalPreset) -> some View {
-        Button {
-            viewModel.allNotesOff()
-            previewNotes.removeAll()
-            viewModel.applyPreset(preset)
-            playPreviewChord()
-        } label: {
-            HStack(spacing: 12) {
-                Text(PresetStyle(rawValue: preset.category)?.emoji ?? "🎵")
-                    .font(.system(size: 20))
-                    .frame(width: 36)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(preset.name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(VitalColors.bodyText)
-                    Text(preset.category)
-                        .font(.system(size: 10))
-                        .foregroundColor(VitalColors.labelText)
-                }
-
-                Spacer()
-
-                Image(systemName: "play.circle")
-                    .font(.system(size: 16))
-                    .foregroundColor(VitalColors.accent.opacity(0.6))
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Preview keyboard strip
-
-    private var previewKeyboardStrip: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("PREVIEW")
-                    .font(.system(size: 8, weight: .bold)).tracking(1.2)
-                    .foregroundColor(VitalColors.labelText)
-                Spacer()
-                Button { playPreviewChord() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "play.fill").font(.system(size: 9))
-                        Text("C maj").font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundColor(VitalColors.accent)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(VitalColors.body)
-                    .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 5)
-            .background(VitalColors.bodyHeading)
-
-            GeometryReader { geo in
-                let whites = [60, 62, 64, 65, 67, 69, 71]
-                let blacks: [(midi: Int, lw: Int)] = [
-                    (61, 0), (63, 1), (66, 3), (68, 4), (70, 5)
-                ]
-                let gap: CGFloat = 1
-                let ww = (geo.size.width - CGFloat(whites.count + 1) * gap) / CGFloat(whites.count)
-                let bw = ww * 0.58
-                let bh = geo.size.height * 0.62
-
-                ZStack(alignment: .topLeading) {
-                    Color(white: 0.10)
-                    HStack(spacing: gap) {
-                        ForEach(whites, id: \.self) { midi in
-                            previewWhiteKey(midi: midi, w: ww, h: geo.size.height)
-                        }
-                    }
-                    .padding(.leading, gap)
-                    ForEach(blacks, id: \.midi) { bk in
-                        previewBlackKey(
-                            midi: bk.midi,
-                            x: gap + CGFloat(bk.lw) * (ww + gap) + ww * 0.60,
-                            w: bw, h: bh)
-                    }
-                }
-            }
-        }
-        .frame(height: 90)
-        .overlay(Rectangle().frame(height: 1)
-            .foregroundColor(Color.white.opacity(0.10)), alignment: .top)
-    }
-
-    private func previewWhiteKey(midi: Int, w: CGFloat, h: CGFloat) -> some View {
-        let pressed = previewNotes.contains(midi)
-        return ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: 3)
-                .fill(LinearGradient(
-                    gradient: Gradient(stops: pressed
-                        ? [.init(color: Color(red: 0.63, green: 0.53, blue: 1.0), location: 0),
-                           .init(color: Color(red: 0.80, green: 0.72, blue: 1.0), location: 1)]
-                        : [.init(color: Color(white: 0.90), location: 0),
-                           .init(color: Color(white: 0.97), location: 0.4),
-                           .init(color: Color(white: 0.84), location: 1)]),
-                    startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color.black.opacity(pressed ? 0.06 : 0.18))
-                .frame(height: 4)
-        }
-        .frame(width: w, height: h)
-        .scaleEffect(pressed
-            ? CGSize(width: 0.97, height: 0.97)
-            : CGSize(width: 1.0,  height: 1.0), anchor: .bottom)
-        .animation(.easeOut(duration: 0.06), value: pressed)
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                if !previewNotes.contains(midi) {
-                    previewNotes.insert(midi)
-                    viewModel.noteOn(note: Int32(midi), velocity: 0.75)
-                }
-            }
-            .onEnded { _ in
-                previewNotes.remove(midi)
-                viewModel.noteOff(Int32(midi))
-            })
-    }
-
-    private func previewBlackKey(midi: Int, x: CGFloat, w: CGFloat, h: CGFloat) -> some View {
-        let pressed = previewNotes.contains(midi)
-        return ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: 3)
-                .fill(LinearGradient(
-                    gradient: Gradient(stops: pressed
-                        ? [.init(color: Color(red: 0.50, green: 0.40, blue: 0.90), location: 0),
-                           .init(color: Color(red: 0.22, green: 0.16, blue: 0.48), location: 1)]
-                        : [.init(color: Color(white: 0.20), location: 0),
-                           .init(color: Color(white: 0.06), location: 1)]),
-                    startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color.white.opacity(pressed ? 0.0 : 0.08))
-                .frame(height: h * 0.28)
-        }
-        .frame(width: w, height: h)
-        .scaleEffect(pressed
-            ? CGSize(width: 0.96, height: 0.95)
-            : CGSize(width: 1.0,  height: 1.0), anchor: .bottom)
-        .animation(.easeOut(duration: 0.06), value: pressed)
-        .offset(x: x)
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in
-                if !previewNotes.contains(midi) {
-                    previewNotes.insert(midi)
-                    viewModel.noteOn(note: Int32(midi), velocity: 0.80)
-                }
-            }
-            .onEnded { _ in
-                previewNotes.remove(midi)
-                viewModel.noteOff(Int32(midi))
-            })
-    }
-
-    // MARK: - Helpers
-
-    private func playPreviewChord() {
-        previewChord.forEach { viewModel.noteOn(note: Int32($0), velocity: 0.72) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            previewChord.forEach { viewModel.noteOff(Int32($0)) }
-        }
-    }
-
-    private func handleImport(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result else { return }
-        let accessing = url.startAccessingSecurityScopedResource()
-        let ext = url.pathExtension.lowercased()
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-
-        if isDir.boolValue {
-            // Folder of .vital presets
-            Task {
-                do {
-                    let count = try await manager.importFolder(from: url)
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                    bankImportResult = "Imported \(count) presets from folder."
-                } catch {
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                    bankImportResult = error.localizedDescription
-                }
-            }
-        } else if ext == "vitalbank" {
-            Task {
-                do {
-                    let count = try await manager.importBank(from: url)
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                    bankImportResult = "Imported \(count) presets from bank."
-                } catch {
-                    if accessing { url.stopAccessingSecurityScopedResource() }
-                    bankImportResult = error.localizedDescription
-                }
-            }
-        } else if ext == "vital" {
-            // Single .vital preset — load directly
-            viewModel.allNotesOff()
-            viewModel.loadVitalPreset(from: url)
-            if accessing { url.stopAccessingSecurityScopedResource() }
-        } else {
-            // JSON preset library
-            if let data = try? Data(contentsOf: url) { manager.importData(data) }
-            if accessing { url.stopAccessingSecurityScopedResource() }
-        }
-    }
-}
-
-// MARK: - Pitch / Mod Wheel
-
-struct WheelControl: View {
-    let label: String
-    @Binding var value: Float
-    var springReturn: Bool = false
-    var color: Color = VitalColors.accent
-
-    @State private var dragStart: Float = 0.5
-
-    var body: some View {
-        VStack(spacing: 3) {
-            Text(label)
-                .font(.system(size: 7, weight: .bold)).tracking(0.5)
-                .foregroundColor(VitalColors.labelText)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color(white: 0.06))
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1))
-
-                GeometryReader { g in
-                    let w = g.size.width, h = g.size.height
-                    let ridgeSpacing: CGFloat = 7
-                    let shift = CGFloat(value) * ridgeSpacing * 2
-
-                    ZStack {
-                        LinearGradient(
-                            colors: [Color(white: 0.10), Color(white: 0.32), Color(white: 0.22), Color(white: 0.10)],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                        .padding(.horizontal, 4)
-
-                        Canvas { ctx, size in
-                            let totalStripes = Int(size.height / ridgeSpacing) + 4
-                            let offset = shift.truncatingRemainder(dividingBy: ridgeSpacing)
-                            for i in 0...totalStripes {
-                                let y = CGFloat(i) * ridgeSpacing - offset
-                                if y < 0 || y > size.height { continue }
-                                var p = Path()
-                                p.move(to: CGPoint(x: 6, y: y))
-                                p.addLine(to: CGPoint(x: size.width - 6, y: y))
-                                ctx.stroke(p, with: .color(Color.white.opacity(0.10)), lineWidth: 1)
-                            }
-                        }
-                        .padding(.horizontal, 4)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            Rectangle()
-                                .fill(color.opacity(0.30))
-                                .frame(width: w - 8, height: max(2, h * CGFloat(value)))
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-
-                        Capsule()
-                            .fill(color.opacity(0.90))
-                            .shadow(color: color.opacity(0.55), radius: 3)
-                            .frame(width: w - 8, height: 8)
-                            .offset(y: (0.5 - CGFloat(value)) * (h - 16))
-                    }
-                    .frame(width: w, height: h)
-                }
-                .padding(4)
-            }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { g in
-                        let delta = Float(-g.translation.height / 160)
-                        value = max(0, min(1, dragStart + delta))
-                    }
-                    .onEnded { _ in
-                        if springReturn {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) {
-                                value = 0.5
-                            }
-                        }
-                        dragStart = value
-                    }
-            )
-            .onAppear { dragStart = value }
-        }
-    }
-}
-
-// MARK: - AU Keyboard View
-
-struct AUKeyboardView: View {
-    let onNoteOn:      (Int32, Float) -> Void
-    let onNoteOff:     (Int32) -> Void
-    let onAllNotesOff: () -> Void
-
-    @State private var activeNotes: Set<Int> = []
-    @State private var octaveShift: Int = 0
-
-    private let baseLowest  = 48
-    private let baseHighest = 72
-
-    private var lowestNote:  Int { baseLowest  + octaveShift * 12 }
-    private var highestNote: Int { baseHighest + octaveShift * 12 }
-
-    private var whiteNotes: [Int] {
-        (lowestNote...highestNote).filter { [0,2,4,5,7,9,11].contains($0 % 12) }
-    }
-    private var blackNotes: [Int] {
-        (lowestNote...highestNote).filter { [1,3,6,8,10].contains($0 % 12) }
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            // Compact octave strip (wheels moved to left macro column)
-            VStack(spacing: 2) {
-                Button {
-                    if octaveShift < 2 {
-                        onAllNotesOff(); activeNotes.removeAll()
-                        octaveShift += 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(octaveShift < 2 ? VitalColors.accent : VitalColors.labelText)
-                        .frame(width: 28, height: 18)
-                        .background(VitalColors.bodyHeading).cornerRadius(2)
-                }.buttonStyle(.plain)
-
-                Text("C\(lowestNote / 12 - 1)")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundColor(VitalColors.bodyText)
-
-                Button {
-                    if octaveShift > -2 {
-                        onAllNotesOff(); activeNotes.removeAll()
-                        octaveShift -= 1
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(octaveShift > -2 ? VitalColors.accent : VitalColors.labelText)
-                        .frame(width: 28, height: 18)
-                        .background(VitalColors.bodyHeading).cornerRadius(2)
-                }.buttonStyle(.plain)
-            }
-            .frame(width: 40)
-            .frame(maxHeight: .infinity)
-            .background(VitalColors.headerBg)
-
-            GeometryReader { geo in
-                let w  = geo.size.width
-                let h  = geo.size.height
-                let ww = w / CGFloat(max(whiteNotes.count, 1))
-                let bw = ww * 0.58
-                let bh = h * 0.58
-
-                ZStack(alignment: .topLeading) {
-                    VitalColors.widgetBg
-                    HStack(spacing: 1) {
-                        ForEach(whiteNotes, id: \.self) { note in
-                            whiteKey(note: note, width: ww - 1, height: h)
-                        }
-                    }
-                    ForEach(blackNotes, id: \.self) { note in
-                        blackKey(note: note,
-                                 x: blackX(note, ww: ww, bw: bw),
-                                 width: bw, height: bh)
-                    }
-                }
-            }
-        }
-        .background(VitalColors.headerBg)
-        .overlay(Rectangle().frame(height: 1)
-            .foregroundColor(VitalColors.panelEdge), alignment: .top)
-    }
-
-    private func whiteKey(note: Int, width: CGFloat, height: CGFloat) -> some View {
-        let pressed = activeNotes.contains(note)
-        return ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(LinearGradient(
-                    colors: pressed
-                        ? [Color(white: 0.72), Color(white: 0.82), Color(white: 0.78)]
-                        : [Color(white: 0.97), Color(white: 0.91), Color(white: 0.84)],
-                    startPoint: .top, endPoint: .bottom
-                ))
-            RoundedRectangle(cornerRadius: 4)
-                .fill(Color.white.opacity(pressed ? 0.0 : 0.55))
-                .frame(height: 3)
-            VStack {
-                Spacer()
-                Rectangle().fill(Color.black.opacity(0.18)).frame(height: 5).cornerRadius(2)
-            }
-            HStack {
-                Rectangle().fill(Color.black.opacity(0.15)).frame(width: 1)
-                Spacer()
-            }
-            if pressed {
-                VStack {
-                    Spacer()
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(VitalColors.accent.opacity(0.45))
-                        .frame(height: height * 0.22)
-                }
-            }
-        }
-        .frame(width: width, height: height)
-        .scaleEffect(CGSize(width: 1, height: pressed ? 0.97 : 1.0), anchor: .top)
-        .shadow(color: Color.black.opacity(0.4), radius: 2, x: 0, y: 2)
-        .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !activeNotes.contains(note) {
-                        activeNotes.insert(note)
-                        onNoteOn(Int32(note), 0.78)
-                    }
-                }
-                .onEnded { _ in
-                    activeNotes.remove(note)
-                    onNoteOff(Int32(note))
+            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($kbDrag) { v, s, _ in s = v.translation.height }
+                .onEnded { v in
+                    keyboardHeight = max(40, min(110, keyboardHeight - v.translation.height))
                 }
         )
-        .animation(.easeOut(duration: 0.06), value: pressed)
-    }
-
-    private func blackKey(note: Int, x: CGFloat, width: CGFloat, height: CGFloat) -> some View {
-        let pressed = activeNotes.contains(note)
-        return ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: 3)
-                .fill(LinearGradient(
-                    colors: pressed
-                        ? [Color(white: 0.35), Color(white: 0.12)]
-                        : [Color(white: 0.28), Color(white: 0.06)],
-                    startPoint: .top, endPoint: .bottom
-                ))
-            HStack {
-                Rectangle()
-                    .fill(Color.white.opacity(pressed ? 0.04 : 0.18))
-                    .frame(width: 2).cornerRadius(1)
-                Spacer()
-            }
-            RoundedRectangle(cornerRadius: 3)
-                .fill(Color.white.opacity(pressed ? 0.0 : 0.12))
-                .frame(height: 4)
-            VStack {
-                Spacer()
-                Rectangle().fill(Color.black.opacity(0.5)).frame(height: 3).cornerRadius(2)
-            }
-            if pressed {
-                VStack {
-                    Spacer()
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(VitalColors.accent.opacity(0.55))
-                        .frame(height: height * 0.25)
-                }
-            }
-        }
-        .frame(width: width, height: height)
-        .offset(x: x)
-        .scaleEffect(CGSize(width: 1, height: pressed ? 0.96 : 1.0), anchor: .top)
-        .shadow(color: Color.black.opacity(0.6), radius: 3, x: 0, y: 3)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !activeNotes.contains(note) {
-                        activeNotes.insert(note)
-                        onNoteOn(Int32(note), 0.82)
-                    }
-                }
-                .onEnded { _ in
-                    activeNotes.remove(note)
-                    onNoteOff(Int32(note))
-                }
-        )
-        .animation(.easeOut(duration: 0.06), value: pressed)
-        .zIndex(1)
-    }
-
-    private func blackX(_ note: Int, ww: CGFloat, bw: CGFloat) -> CGFloat {
-        let whitesBefore = whiteNotes.filter { $0 < note }.count
-        return CGFloat(whitesBefore) * ww - bw * 0.5
     }
 }
