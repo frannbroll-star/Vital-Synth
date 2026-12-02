@@ -242,12 +242,6 @@ public class VitalAUAudioUnit: AUAudioUnit {
             let flags   = s.smoothFlags
             let names   = VitalAUAudioUnit.smoothedNames
 
-            // Note On from the on-screen keyboard (main thread) restarts the FM ramp too.
-            if flags[0] != flags[1] {
-                flags[1] = flags[0]
-                VitalAUAudioUnit.resetFMSmoothing(w, targets: targets, state: state,
-                                                  types: types, names: names)
-            }
 
             var event = realtimeEventListHead?.pointee
             while event != nil {
@@ -257,8 +251,8 @@ public class VitalAUAudioUnit: AUAudioUnit {
                     let channel = Int32((m.data.0 & 0x0F)) + 1
                     switch status {
                     case 0x90 where m.data.2 > 0:
-                        VitalAUAudioUnit.resetFMSmoothing(w, targets: targets, state: state,
-                                                          types: types, names: names)
+                        
+
                         w.note(on: Int32(m.data.1), velocity: Float(m.data.2) / 127.0, channel: channel)
                     case 0x80, 0x90:
                         w.noteOff(Int32(m.data.1), lift: 0, channel: channel)
@@ -486,12 +480,6 @@ public class VitalAUAudioUnit: AUAudioUnit {
 
     /// Routings every new engine starts with, before the saved ones are replayed.
     private func wireDefaultModulations(on w: VitalEngineWrapper) {
-        // LFO routings are connected on demand: the engine has a limited number of
-        // modulation slots, so pre-connecting every LFO to every target would fill them.
-        let targetIdx = Int((paramValues[44] ?? 0).rounded())
-        let targetParam = lfoTargets[min(max(targetIdx, 0), lfoTargets.count - 1)]
-        applyLfo1(amount: paramValues[43] ?? 0.3, destination: targetParam, to: w)
-        _ = w.connectModulation("mod_wheel", to: "filter_1_cutoff", amount: 0.5)
     }
 
     /// LFO 1 routing driven by the AUParameterTree (addresses 43 / 44).
