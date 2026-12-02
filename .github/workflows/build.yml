@@ -1,4 +1,4 @@
-name: Build Vital iOS IPA
+name: Build Vital iOS Unsigned IPA
 
 on:
   workflow_dispatch:
@@ -17,24 +17,38 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
+      - name: Build VitalEngine Static Library
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -B build_engine -S . \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_engine --config Release -j$(sysctl -n hw.ncpu)
+          cp build_engine/libVitalEngine.a lib/libVitalEngine.a
+
       - name: Build Unsigned Archive
         run: |
           PROJECT=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/,0' | sed '1d' | head -n 1 | xargs)
+          SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/,0' | sed '1d' | sed '/^$/d' | head -n 1 | xargs)
           xcodebuild -project "$PROJECT" \
             -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
             -archivePath build/Vital.xcarchive \
             CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_REQUIRED=NO \
+            CODE_SIGN_ALLOWED=NO \
             archive
 
       - name: Package IPA
         run: |
           mkdir -p Payload
           cp -R build/Vital.xcarchive/Products/Applications/*.app Payload/
+          mkdir -p "Payload/Vital Synth.app/Wavetables" "Payload/Vital Synth.app/PlugIns/VitalAU.appex/Wavetables"
+          cp *.vitaltable "Payload/Vital Synth.app/Wavetables/" && cp *.vitaltable "Payload/Vital Synth.app/PlugIns/VitalAU.appex/Wavetables/"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload Vital-Synth-Mod.ipa
 
       - name: Upload IPA Artifact
