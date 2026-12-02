@@ -21,7 +21,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.pow
 
 val BgDark = Color(0xFF14161D)
 val CardBg = Color(0xFF1E212B)
@@ -152,8 +151,21 @@ fun PianoBarAU(baseOctave: Int, onOctaveChange: (Int) -> Unit, onNoteOn: (Int) -
         }
     }
 }
+package com.vitalsynth
 
-
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.*
 
 @Composable
 fun VoiceTabAU(engine: VitalEngineWrapper, dragModSource: String?, onSelectMod: (String?) -> Unit) {
@@ -247,6 +259,25 @@ fun OscCardAU(modifier: Modifier, oscNum: Int, title: String, wts: List<String>,
         }
     }
 }
+package com.vitalsynth
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 
 @Composable
 fun FilterMonoCardAU(modifier: Modifier, engine: VitalEngineWrapper, dragModSource: String?, onSelectMod: (String?) -> Unit) {
