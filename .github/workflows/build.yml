@@ -20,7 +20,7 @@ jobs:
       - name: Build VitalEngine Static Library
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          cmake -B build_engine -S . \
+          cmake -B build_engine -S cpp \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
