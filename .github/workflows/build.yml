@@ -1,21 +1,28 @@
 name: Build SerVital Android APK
 
 on:
-  workflow_dispatch:
   push:
     branches: [ Android ]
-    paths:
-      - '.github/workflows/build.yml'
-      - 'cpp/**'
-      - 'vial/**'
-      - '*.vitaltable'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: "26.1.10909125"
+  ANDROID_CMAKE_VERSION: "3.22.1"
 
 jobs:
-  build-android:
+  build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout repository
+      - name: Checkout (Android branch, with submodules)
         uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -23,24 +30,38 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          distribution: temurin
+          java-version: "17"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Generate Android App Skeleton & Oboe + VitalEngine Bridge
+      - name: Install SDK platform, build-tools, NDK and CMake
         run: |
-          mkdir -p app/src/main/java/com/servital/synth
-          mkdir -p app/src/main/cpp
-          mkdir -p app/src/main/assets/Wavetables
-          mkdir -p app/src/main/res/values
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}"
 
-          cp *.vitaltable app/src/main/assets/Wavetables/ 2>/dev/null || true
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.7"
 
-          cat << 'EOF' > settings.gradle
+      - name: Verify repository layout
+        run: |
+          missing=0
+          for p in cpp/CMakeLists.txt vial/src JuceStub; do
+            if [ ! -e "$p" ]; then echo "::error::Missing '$p' in the repository root"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Generate Gradle project files
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'SERVITAL_EOF'
           pluginManagement {
               repositories {
                   google()
@@ -55,55 +76,59 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "SerVital"
+          rootProject.name = 'SerVital'
           include ':app'
-          EOF
-
-          cat << 'EOF' > build.gradle
+          SERVITAL_EOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'SERVITAL_EOF'
           plugins {
-              id 'com.android.application' version '8.5.2' apply false
-              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+              id 'com.android.application' version '8.3.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.23' apply false
           }
-          EOF
-
-          cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
+          SERVITAL_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'SERVITAL_EOF'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
           kotlin.code.style=official
-          android.prefabVersion=2.0.0
-          EOF
-
-          cat << 'EOF' > app/build.gradle
+          SERVITAL_EOF
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'SERVITAL_EOF'
           plugins {
               id 'com.android.application'
               id 'org.jetbrains.kotlin.android'
           }
 
           android {
-              namespace 'com.servital.synth'
+              namespace 'com.servital.app'
               compileSdk 34
+              ndkVersion '26.1.10909125'
 
               defaultConfig {
-                  applicationId "com.servital.synth"
-                  minSdk 26
+                  applicationId 'com.servital.app'
+                  minSdk 29            // MediaStore.Downloads (no storage permission needed)
                   targetSdk 34
                   versionCode 1
-                  versionName "1.0-android"
+                  versionName '1.0'
 
-                  ndk {
-                      abiFilters 'arm64-v8a'
-                  }
+                  ndk { abiFilters 'arm64-v8a' }
+
                   externalNativeBuild {
                       cmake {
-                          cppFlags "-std=c++17 -O3 -ffast-math -DNDEBUG"
-                          arguments "-DANDROID_STL=c++_shared"
+                          cppFlags '-std=c++17 -frtti -fexceptions'
+                          arguments '-DANDROID_STL=c++_shared', '-DANDROID_ARM_NEON=TRUE'
                       }
                   }
               }
 
-              buildTypes {
-                  release {
-                      minifyEnabled false
+              buildFeatures {
+                  prefab true          // Oboe is consumed as a Prefab package
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path 'src/main/cpp/CMakeLists.txt'
+                      version '3.22.1'
                   }
               }
 
@@ -114,38 +139,27 @@ jobs:
               kotlinOptions {
                   jvmTarget = '17'
               }
-              buildFeatures {
-                  prefab true
-              }
-              externalNativeBuild {
-                  cmake {
-                      path "src/main/cpp/CMakeLists.txt"
-                      version "3.22.1"
-                  }
-              }
           }
 
           dependencies {
-              implementation 'androidx.core:core-ktx:1.13.1'
-              implementation 'androidx.appcompat:appcompat:1.7.0'
-              implementation 'com.google.android.material:material:1.12.0'
               implementation 'com.google.oboe:oboe:1.9.0'
           }
-          EOF
-
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          SERVITAL_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'SERVITAL_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
               <application
-                  android:allowBackup="true"
+                  android:allowBackup="false"
                   android:label="SerVital"
-                  android:supportsRtl="true"
-                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
-                      android:screenOrientation="portrait">
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -153,207 +167,1061 @@ jobs:
                   </activity>
               </application>
           </manifest>
-          EOF
+          SERVITAL_EOF
 
-          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+      - name: Generate native build (CMake + JNI bridge)
+        run: |
+          mkdir -p "$(dirname 'app/src/main/cpp/CMakeLists.txt')"
+          cat > 'app/src/main/cpp/CMakeLists.txt' <<'SERVITAL_EOF'
           cmake_minimum_required(VERSION 3.22.1)
-          project(servital_android CXX C)
+          project(servital_jni LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          # DSP code cannot run in real time at -O0: optimise even in the debug APK.
+          set(CMAKE_C_FLAGS_DEBUG   "-O3 -DNDEBUG")
+          set(CMAKE_CXX_FLAGS_DEBUG "-O3 -DNDEBUG")
+
+          # app/src/main/cpp -> repository root
+          get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 
           find_package(oboe REQUIRED CONFIG)
 
-          set(ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../")
-          add_subdirectory("${ROOT_DIR}/cpp" vital_engine_build)
+          # Existing engine library (target VitalEngine, defined in <repo>/cpp/CMakeLists.txt)
+          if(NOT TARGET VitalEngine)
+              add_subdirectory("${REPO_ROOT}/cpp" "${CMAKE_CURRENT_BINARY_DIR}/vital_engine")
+          endif()
+
+          # Include directories for vial/src and JuceStub: every directory that holds a
+          # header, plus its parent (so that includes such as "json/json.h" resolve).
+          set(SERVITAL_INCLUDE_DIRS "${REPO_ROOT}/vial/src" "${REPO_ROOT}/JuceStub" "${REPO_ROOT}/cpp")
+          foreach(root "${REPO_ROOT}/vial/src" "${REPO_ROOT}/JuceStub")
+              file(GLOB_RECURSE _headers "${root}/*.h" "${root}/*.hpp")
+              foreach(h ${_headers})
+                  get_filename_component(d "${h}" DIRECTORY)
+                  get_filename_component(p "${d}" DIRECTORY)
+                  list(APPEND SERVITAL_INCLUDE_DIRS "${d}" "${p}")
+              endforeach()
+          endforeach()
+          list(REMOVE_DUPLICATES SERVITAL_INCLUDE_DIRS)
 
           add_library(servital_jni SHARED jni_bridge.cpp)
+          target_include_directories(servital_jni PRIVATE ${SERVITAL_INCLUDE_DIRS})
+          target_link_libraries(servital_jni PRIVATE VitalEngine oboe::oboe log android)
+          SERVITAL_EOF
+          mkdir -p "$(dirname 'app/src/main/cpp/jni_bridge.cpp')"
+          cat > 'app/src/main/cpp/jni_bridge.cpp' <<'SERVITAL_EOF'
+          // jni_bridge.cpp — Oboe output + vital::SoundEngine, mirroring VitalEngineWrapper.mm
+          #include <jni.h>
+          #include <android/log.h>
+          #include <oboe/Oboe.h>
 
-          target_include_directories(servital_jni PRIVATE
-              "${ROOT_DIR}/vial/src/common"
-              "${ROOT_DIR}/vial/src/synthesis/framework"
-              "${ROOT_DIR}/vial/src/synthesis/effects_engine"
-              "${ROOT_DIR}/vial/src/synthesis/lookups"
-              "${ROOT_DIR}/vial/src/synthesis/modules"
-              "${ROOT_DIR}/vial/src/synthesis/producers"
-              "${ROOT_DIR}/vial/src/synthesis/filters"
-              "${ROOT_DIR}/vial/src/synthesis/modulators"
-              "${ROOT_DIR}/vial/src/synthesis/effects"
-              "${ROOT_DIR}/JuceStub"
-          )
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstring>
+          #include <memory>
+          #include <mutex>
+          #include <string>
+          #include <utility>
+          #include <vector>
 
-          target_link_libraries(servital_jni
-              VitalEngine
-              oboe::oboe
-              android
-              log
-          )
-          EOF                          recButton.text = "● REC AUDIO (.WAV PARA BANDLAB)"
-                          recButton.setBackgroundColor(Color.parseColor("#DC2626"))
-                          if (ok) {
-                              exportToDownloads(tempWav)
+          #include "sound_engine.h"
+          #include "tuning.h"
+          #include "wavetable.h"
+          #include "wave_frame.h"
+          #include "synth_parameters.h"
+          #include "synth_constants.h"
+          #include "synth_types.h"
+          #include "value.h"
+          #include "json/json.h"
+
+          #define LOG_TAG "SerVital"
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+
+          namespace {
+
+          constexpr int kPolySize = vital::poly_float::kSize;   // stereo = indices 0 (L), 1 (R)
+
+          // ─── Engine ───────────────────────────────────────────────────────────────────
+
+          struct Synth {
+              vital::SoundEngine *engine = nullptr;
+              Tuning              tuning;
+              vital::control_map  controls;
+              std::mutex          lock;
+              int                 sampleRate = 48000;
+
+              explicit Synth(int sr) : sampleRate(sr) {
+                  engine = new vital::SoundEngine();
+                  engine->setTuning(&tuning);
+                  engine->setSampleRate(sampleRate);
+                  controls = engine->getControls();
+
+                  setRaw("filter_1_on", 1.0f);
+                  setRaw("filter_2_on", 0.0f);                 // FILTER 2 off at init
+                  setRaw("filter_1_osc1_input", 1.0f);
+                  setRaw("filter_1_osc2_input", 1.0f);
+                  setRaw("filter_1_osc3_input", 1.0f);
+                  setRaw("filter_2_osc1_input", 0.0f);
+                  setRaw("filter_2_osc2_input", 0.0f);
+                  setRaw("filter_2_osc3_input", 0.0f);
+                  setRaw("osc_1_destination", 0.0f);
+                  setRaw("osc_2_destination", 0.0f);
+                  setRaw("osc_3_destination", 0.0f);
+
+                  setRaw("reverb_on", 0.0f);
+                  setRaw("delay_on", 0.0f);
+                  setRaw("chorus_on", 0.0f);
+                  setRaw("compressor_on", 0.0f);
+                  setRaw("distortion_on", 0.0f);
+                  setRaw("phaser_on", 0.0f);
+                  setRaw("flanger_on", 0.0f);
+                  setRaw("equalizer_on", 0.0f);
+                  setRaw("pitch_bend_range", 2.0f);
+
+                  for (int i = 0; i < vital::kNumOscillators; ++i) {
+                      vital::Wavetable *wt = engine->getWavetable(i);
+                      if (!wt) continue;
+                      const vital::WaveFrame *frame =
+                          vital::PredefinedWaveFrames::getWaveFrame(vital::PredefinedWaveFrames::kSaw);
+                      wt->loadWaveFrame(frame);
+                      wt->setName("Init");
+                      wt->postProcess(1.0f);
+                      wt->markUsed();
+                  }
+                  engine->checkOversampling();
+              }
+
+              ~Synth() { delete engine; }
+
+              void setRaw(const char *name, float v) {
+                  auto it = controls.find(std::string(name));
+                  if (it != controls.end()) it->second->set(vital::poly_float(v));
+              }
+          };
+
+          std::atomic<Synth *> gSynth{nullptr};   // created once, kept for the process lifetime
+
+          // ─── WAV capture ring buffer (single producer: audio thread, single consumer: Kotlin) ───
+
+          constexpr uint32_t kRingSize = 1u << 21;            // int16 samples (interleaved L/R)
+          constexpr uint32_t kRingMask = kRingSize - 1;
+          std::vector<int16_t>   gRing;                       // allocated before the stream starts
+          std::atomic<uint32_t>  gWrite{0};
+          std::atomic<uint32_t>  gRead{0};
+          std::atomic<bool>      gRecording{false};
+
+          // ─── Oboe callback ───────────────────────────────────────────────────────────
+
+          class RenderCallback : public oboe::AudioStreamDataCallback {
+          public:
+              oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *audioData,
+                                                    int32_t numFrames) override {
+                  float *out = static_cast<float *>(audioData);
+                  Synth *s = gSynth.load(std::memory_order_acquire);
+
+                  // try_lock: never block the audio thread (same policy as the iOS wrapper).
+                  if (!s || !s->lock.try_lock()) {
+                      std::memset(out, 0, sizeof(float) * 2 * static_cast<size_t>(numFrames));
+                      return oboe::DataCallbackResult::Continue;
+                  }
+
+                  const int kChunk = vital::kMaxBufferSize;
+                  int offset = 0;
+                  while (offset < numFrames) {
+                      int block = std::min(kChunk, static_cast<int>(numFrames) - offset);
+                      s->engine->process(block);
+                      const float *buf = reinterpret_cast<const float *>(s->engine->output(0)->buffer);
+                      for (int i = 0; i < block; ++i) {
+                          out[2 * (offset + i)]     = buf[i * kPolySize + 0];
+                          out[2 * (offset + i) + 1] = buf[i * kPolySize + 1];
+                      }
+                      offset += block;
+                  }
+                  s->lock.unlock();
+
+                  const uint32_t total = static_cast<uint32_t>(numFrames) * 2u;
+                  for (uint32_t i = 0; i < total; ++i)
+                      out[i] = std::max(-1.0f, std::min(1.0f, out[i]));
+
+                  if (gRecording.load(std::memory_order_relaxed) && !gRing.empty()) {
+                      const uint32_t w = gWrite.load(std::memory_order_relaxed);
+                      const uint32_t r = gRead.load(std::memory_order_acquire);
+                      uint32_t n = std::min(total, kRingSize - (w - r));
+                      n &= ~1u;                                   // keep L/R pairs together
+                      for (uint32_t k = 0; k < n; ++k)
+                          gRing[(w + k) & kRingMask] = static_cast<int16_t>(lrintf(out[k] * 32767.0f));
+                      gWrite.store(w + n, std::memory_order_release);
+                  }
+                  return oboe::DataCallbackResult::Continue;
+              }
+          };
+
+          std::mutex                          gControl;       // guards stream lifecycle (UI thread only)
+          std::shared_ptr<oboe::AudioStream>  gStream;
+          std::shared_ptr<RenderCallback>     gCallback;
+
+          // ─── Wavetable loading (.vitaltable: groups → components → keyframes[wave_data]) ───
+
+          std::vector<uint8_t> base64Decode(const std::string &s) {
+              auto val = [](unsigned char c) -> int {
+                  if (c >= 'A' && c <= 'Z') return c - 'A';
+                  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+                  if (c >= '0' && c <= '9') return c - '0' + 52;
+                  if (c == '+') return 62;
+                  if (c == '/') return 63;
+                  return -1;
+              };
+              std::vector<uint8_t> out;
+              out.reserve(s.size() * 3 / 4);
+              int acc = 0, bits = -8;
+              for (unsigned char c : s) {
+                  if (c == '=') break;
+                  int v = val(c);
+                  if (v < 0) continue;
+                  acc = (acc << 6) | v;
+                  bits += 6;
+                  if (bits >= 0) {
+                      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+                      bits -= 8;
+                  }
+              }
+              return out;
+          }
+
+          bool loadFrames(vital::Wavetable *wt, const float *samples, int count) {
+              const int kSize = vital::WaveFrame::kWaveformSize;
+              int numFrames = std::max(1, count / kSize);
+              numFrames = std::min(numFrames, vital::kNumOscillatorWaveFrames);
+              wt->setNumFrames(numFrames);
+              vital::WaveFrame frame;
+              std::vector<float> buf(kSize);
+              for (int f = 0; f < numFrames; ++f) {
+                  std::fill(buf.begin(), buf.end(), 0.0f);
+                  int start = f * kSize;
+                  int avail = std::min(kSize, count - start);
+                  if (avail > 0) std::copy(samples + start, samples + start + avail, buf.begin());
+                  frame.loadTimeDomain(buf.data());
+                  wt->loadWaveFrame(&frame, f);
+              }
+              wt->postProcess(1.0f);
+              wt->markUsed();
+              return true;
+          }
+
+          bool loadVitalTable(Synth *s, int osc, const std::string &text) {
+              if (osc < 0 || osc >= vital::kNumOscillators) return false;
+              try {
+                  json j = json::parse(text);
+                  const int kSize = vital::WaveFrame::kWaveformSize;
+                  std::vector<std::pair<int, std::vector<float>>> frames;
+
+                  for (auto &group : j.value("groups", json::array())) {
+                      for (auto &comp : group.value("components", json::array())) {
+                          if (!comp.count("keyframes")) continue;
+                          for (auto &kf : comp["keyframes"]) {
+                              if (!kf.count("wave_data")) continue;
+                              std::vector<uint8_t> raw = base64Decode(kf["wave_data"].get<std::string>());
+                              if (raw.size() < static_cast<size_t>(kSize) * 4) continue;
+                              std::vector<float> f(kSize);
+                              std::memcpy(f.data(), raw.data(), static_cast<size_t>(kSize) * sizeof(float));
+                              frames.emplace_back(kf.value("position", 0), std::move(f));
                           }
+                          if (!frames.empty()) break;
+                      }
+                      if (!frames.empty()) break;
+                  }
+                  if (frames.empty()) return false;
+
+                  std::stable_sort(frames.begin(), frames.end(),
+                                   [](const auto &a, const auto &b) { return a.first < b.first; });
+                  std::vector<float> all;
+                  all.reserve(frames.size() * static_cast<size_t>(kSize));
+                  for (auto &fr : frames) all.insert(all.end(), fr.second.begin(), fr.second.end());
+
+                  vital::Wavetable *wt = s->engine->getWavetable(osc);
+                  if (!wt) return false;
+                  loadFrames(wt, all.data(), static_cast<int>(all.size()));   // FFT work without the lock
+                  wt->setName(j.value("name", std::string("Wavetable")));
+
+                  std::lock_guard<std::mutex> g(s->lock);
+                  static const char *kFrameParams[3] = {"osc_1_wave_frame", "osc_2_wave_frame", "osc_3_wave_frame"};
+                  auto it = s->controls.find(std::string(kFrameParams[osc]));
+                  if (it != s->controls.end()) {
+                      vital::poly_float cur = it->second->value();
+                      it->second->set(cur);                 // force the oscillator to re-read the table
+                  }
+                  return true;
+              } catch (...) {
+                  return false;
+              }
+          }
+
+          }  // namespace
+
+          // ─── JNI ─────────────────────────────────────────────────────────────────────
+
+          #define JNI(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_servital_app_NativeBridge_##name
+
+          JNI(jboolean, start)(JNIEnv *, jobject) {
+              std::lock_guard<std::mutex> g(gControl);
+              if (gStream) return JNI_TRUE;
+              if (gRing.empty()) gRing.assign(kRingSize, 0);
+
+              auto cb = std::make_shared<RenderCallback>();
+              oboe::AudioStreamBuilder builder;
+              builder.setDirection(oboe::Direction::Output)
+                  ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+                  ->setSharingMode(oboe::SharingMode::Exclusive)
+                  ->setFormat(oboe::AudioFormat::Float)
+                  ->setChannelCount(oboe::ChannelCount::Stereo)
+                  ->setUsage(oboe::Usage::Media)
+                  ->setDataCallback(cb);
+
+              std::shared_ptr<oboe::AudioStream> stream;
+              oboe::Result res = builder.openStream(stream);
+              if (res != oboe::Result::OK || !stream) {
+                  LOGE("openStream failed: %s", oboe::convertToText(res));
+                  return JNI_FALSE;
+              }
+
+              const int sr = stream->getSampleRate();
+              Synth *s = gSynth.load();
+              if (!s) {
+                  s = new Synth(sr);
+                  gSynth.store(s, std::memory_order_release);
+              } else if (s->sampleRate != sr) {
+                  std::lock_guard<std::mutex> sg(s->lock);
+                  s->sampleRate = sr;
+                  s->engine->setSampleRate(sr);
+              }
+
+              stream->setBufferSizeInFrames(stream->getFramesPerBurst() * 2);
+              res = stream->requestStart();
+              if (res != oboe::Result::OK) {
+                  LOGE("requestStart failed: %s", oboe::convertToText(res));
+                  stream->close();
+                  return JNI_FALSE;
+              }
+              gCallback = cb;
+              gStream = stream;
+              LOGI("audio started: %d Hz, burst %d", sr, stream->getFramesPerBurst());
+              return JNI_TRUE;
+          }
+
+          JNI(void, stop)(JNIEnv *, jobject) {
+              std::lock_guard<std::mutex> g(gControl);
+              if (!gStream) return;
+              gStream->requestStop();
+              gStream->close();
+              gStream.reset();
+              gCallback.reset();
+          }
+
+          JNI(void, noteOn)(JNIEnv *, jobject, jint note, jfloat velocity) {
+              Synth *s = gSynth.load();
+              if (!s) return;
+              std::lock_guard<std::mutex> g(s->lock);
+              s->engine->noteOn(note, velocity, 0, 0);
+          }
+
+          JNI(void, noteOff)(JNIEnv *, jobject, jint note) {
+              Synth *s = gSynth.load();
+              if (!s) return;
+              std::lock_guard<std::mutex> g(s->lock);
+              s->engine->noteOff(note, 0.5f, 0, 0);
+          }
+
+          JNI(void, allNotesOff)(JNIEnv *, jobject) {
+              Synth *s = gSynth.load();
+              if (!s) return;
+              std::lock_guard<std::mutex> g(s->lock);
+              s->engine->allNotesOff(0);
+              s->engine->allSoundsOff();
+          }
+
+          JNI(void, setParam)(JNIEnv *env, jobject, jstring jname, jfloat value) {
+              Synth *s = gSynth.load();
+              if (!s || !jname || !std::isfinite(value)) return;
+              const char *name = env->GetStringUTFChars(jname, nullptr);
+              if (!name) return;
+              {
+                  std::lock_guard<std::mutex> g(s->lock);
+                  s->setRaw(name, value);
+                  if (std::strcmp(name, "oversampling") == 0) s->engine->checkOversampling();
+              }
+              env->ReleaseStringUTFChars(jname, name);
+          }
+
+          JNI(jboolean, loadWavetable)(JNIEnv *env, jobject, jint osc, jstring jjson) {
+              Synth *s = gSynth.load();
+              if (!s || !jjson) return JNI_FALSE;
+              const char *chars = env->GetStringUTFChars(jjson, nullptr);
+              if (!chars) return JNI_FALSE;
+              std::string text(chars);
+              env->ReleaseStringUTFChars(jjson, chars);
+              return loadVitalTable(s, osc, text) ? JNI_TRUE : JNI_FALSE;
+          }
+
+          JNI(jint, getSampleRate)(JNIEnv *, jobject) {
+              Synth *s = gSynth.load();
+              return s ? s->sampleRate : 48000;
+          }
+
+          JNI(void, setRecording)(JNIEnv *, jobject, jboolean on) {
+              if (on) {
+                  gRead.store(gWrite.load(std::memory_order_acquire), std::memory_order_release);
+                  gRecording.store(true, std::memory_order_release);
+              } else {
+                  gRecording.store(false, std::memory_order_release);
+              }
+          }
+
+          // Copies pending PCM (interleaved int16 L/R) into the Kotlin array; returns the number of shorts.
+          JNI(jint, readRecorded)(JNIEnv *env, jobject, jshortArray arr) {
+              if (!arr || gRing.empty()) return 0;
+              const uint32_t cap = static_cast<uint32_t>(env->GetArrayLength(arr));
+              const uint32_t r = gRead.load(std::memory_order_relaxed);
+              const uint32_t w = gWrite.load(std::memory_order_acquire);
+              uint32_t n = std::min(w - r, cap);
+              n &= ~1u;
+              if (n == 0) return 0;
+              const uint32_t start = r & kRingMask;
+              const uint32_t first = std::min(n, kRingSize - start);
+              env->SetShortArrayRegion(arr, 0, static_cast<jsize>(first), gRing.data() + start);
+              if (n > first)
+                  env->SetShortArrayRegion(arr, static_cast<jsize>(first),
+                                           static_cast<jsize>(n - first), gRing.data());
+              gRead.store(r + n, std::memory_order_release);
+              return static_cast<jint>(n);
+          }
+          SERVITAL_EOF
+
+      - name: Generate MainActivity.kt
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/servital/app/MainActivity.kt')"
+          cat > 'app/src/main/java/com/servital/app/MainActivity.kt' <<'SERVITAL_EOF'
+          package com.servital.app
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.pm.ActivityInfo
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewConfiguration
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.FileOutputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.min
+          import kotlin.math.pow
+          import kotlin.math.roundToInt
+          import kotlin.math.sin
+
+          /** JNI bridge (implemented in app/src/main/cpp/jni_bridge.cpp). */
+          object NativeBridge {
+              init { System.loadLibrary("servital_jni") }
+
+              external fun start(): Boolean
+              external fun stop()
+              external fun noteOn(note: Int, velocity: Float)
+              external fun noteOff(note: Int)
+              external fun allNotesOff()
+              external fun setParam(name: String, value: Float)
+              external fun loadWavetable(osc: Int, json: String): Boolean
+              external fun getSampleRate(): Int
+              external fun setRecording(on: Boolean)
+              external fun readRecorded(buf: ShortArray): Int
+          }
+
+          // ─── Engine constants ────────────────────────────────────────────────────────
+
+          /** osc_1_distortion_type for "FM <- OSC 2" on oscillator 1 (0 NONE, 1 SYNC, 2 FORM, ... 6 PULSE, 7/8 FM <- OSC, 9 FM <- SMP). */
+          private const val OSC1_FM_FROM_OSC2 = 7f
+
+          private const val CUTOFF_MIN_NOTE = 15.51318f   // 20 Hz
+          private const val CUTOFF_MAX_NOTE = 136.0f      // ~20 kHz
+          private const val ENV_TIME_MAX = 2.378414f      // Vital env time knob max (value^4 seconds → 32 s)
+
+          private fun cutoffNote(norm: Float) = CUTOFF_MIN_NOTE + norm * (CUTOFF_MAX_NOTE - CUTOFF_MIN_NOTE)
+
+          private fun cutoffLabel(norm: Float): String {
+              val hz = (440.0 * 2.0.pow((cutoffNote(norm) - 69.0) / 12.0)).coerceIn(20.0, 20000.0)
+              return if (hz < 999.5) "${hz.roundToInt()} Hz" else String.format(Locale.US, "%.1f kHz", hz / 1000.0)
+          }
+
+          private fun envLabel(norm: Float): String {
+              val sec = (norm * ENV_TIME_MAX).toDouble().pow(4.0)
+              return if (sec < 1.0) "${(sec * 1000.0).roundToInt()} ms" else String.format(Locale.US, "%.2f s", sec)
+          }
+
+          private fun percent(norm: Float) = "${(norm * 100f).roundToInt()}%"
+
+          private fun transposeSemitones(norm: Float) = (norm * 96f).roundToInt() - 48
+
+          private fun transposeLabel(norm: Float): String {
+              val st = transposeSemitones(norm)
+              return (if (st > 0) "+$st" else "$st") + " st"
+          }
+
+          // ─── Knob: touch Drag-and-Hold, double tap = reset ───────────────────────────
+
+          @SuppressLint("ClickableViewAccessibility")
+          class KnobView(
+              context: Context,
+              private val label: String,
+              private val defaultNorm: Float,
+              private val format: (Float) -> String,
+              private val onValue: (Float) -> Unit
+          ) : View(context) {
+
+              var norm: Float = defaultNorm
+                  private set
+
+              private val density = resources.displayMetrics.density
+              private val slop = ViewConfiguration.get(context).scaledTouchSlop
+              private val dragRangePx = 220f * density          // full travel of the knob
+
+              private var lastY = 0f
+              private var downX = 0f
+              private var downY = 0f
+              private var downTime = 0L
+              private var moved = false
+              private var lastTapTime = 0L
+
+              private val oval = RectF()
+              private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+                  strokeWidth = 6f * density; color = Color.rgb(58, 58, 74)
+              }
+              private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+                  strokeWidth = 6f * density; color = Color.rgb(170, 136, 255)
+              }
+              private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+                  strokeWidth = 3f * density; color = Color.WHITE
+              }
+              private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER; textSize = 11f * density
+                  color = Color.rgb(190, 190, 205); typeface = Typeface.DEFAULT_BOLD
+              }
+              private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER; textSize = 13f * density; color = Color.WHITE
+              }
+
+              fun setNorm(v: Float, notify: Boolean) {
+                  norm = v.coerceIn(0f, 1f)
+                  invalidate()
+                  if (notify) onValue(norm)
+              }
+
+              /** Pushes the current value to the engine without changing it. */
+              fun emit() = onValue(norm)
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val topH = 20f * density
+                  val bottomH = 20f * density
+                  val cx = w / 2f
+                  val cy = topH + (h - topH - bottomH) / 2f
+                  val r = min(w - 16f * density, h - topH - bottomH) / 2f - 6f * density
+
+                  canvas.drawText(label, cx, 14f * density, labelPaint)
+
+                  oval.set(cx - r, cy - r, cx + r, cy + r)
+                  canvas.drawArc(oval, 135f, 270f, false, trackPaint)
+                  canvas.drawArc(oval, 135f, 270f * norm, false, arcPaint)
+
+                  val ang = Math.toRadians((135f + 270f * norm).toDouble())
+                  val x0 = (cx + cos(ang) * r * 0.35).toFloat()
+                  val y0 = (cy + sin(ang) * r * 0.35).toFloat()
+                  val x1 = (cx + cos(ang) * r * 0.85).toFloat()
+                  val y1 = (cy + sin(ang) * r * 0.85).toFloat()
+                  canvas.drawLine(x0, y0, x1, y1, needlePaint)
+
+                  canvas.drawText(format(norm), cx, h - 5f * density, valuePaint)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          // Keep the ScrollView from stealing the gesture while the knob is held.
+                          parent?.requestDisallowInterceptTouchEvent(true)
+                          lastY = e.y
+                          downX = e.x
+                          downY = e.y
+                          downTime = e.eventTime
+                          moved = false
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          // The view keeps receiving MOVE events even when the finger leaves its bounds.
+                          parent?.requestDisallowInterceptTouchEvent(true)
+                          if (!moved) {
+                              if (abs(e.x - downX) > slop || abs(e.y - downY) > slop) {
+                                  moved = true
+                                  lastY = e.y
+                              }
+                          } else {
+                              val dy = lastY - e.y                  // drag up = increase
+                              lastY = e.y
+                              setNorm(norm + dy / dragRangePx, true)
+                          }
+                          return true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          parent?.requestDisallowInterceptTouchEvent(false)
+                          if (!moved && e.eventTime - downTime < 250L) {
+                              if (e.eventTime - lastTapTime < 350L) {
+                                  lastTapTime = 0L
+                                  setNorm(defaultNorm, true)        // double tap → default
+                              } else {
+                                  lastTapTime = e.eventTime
+                              }
+                          }
+                          performClick()
+                          return true
+                      }
+                      MotionEvent.ACTION_CANCEL -> {
+                          parent?.requestDisallowInterceptTouchEvent(false)
+                          return true
                       }
                   }
-                  root.addView(recButton)
+                  return super.onTouchEvent(e)
+              }
+
+              override fun performClick(): Boolean = super.performClick()
+          }
+
+          // ─── One-octave keyboard C2…C3 (MIDI 36…48) with glissando ───────────────────
+
+          @SuppressLint("ClickableViewAccessibility")
+          class KeyboardView(
+              context: Context,
+              private val onNoteOn: (Int) -> Unit,
+              private val onNoteOff: (Int) -> Unit
+          ) : View(context) {
+
+              companion object {
+                  const val BASE_NOTE = 36                                   // C2
+                  private val WHITE_OFFSETS = intArrayOf(0, 2, 4, 5, 7, 9, 11, 12)
+                  private val BLACK_OFFSETS = intArrayOf(1, 3, 6, 8, 10)
+                  private val BLACK_AFTER_WHITE = intArrayOf(0, 1, 3, 4, 5)  // black key sits on the right edge of this white key
+                  private const val NUM_KEYS = 13
+              }
+
+              private val pointerNote = HashMap<Int, Int>()                  // pointerId → note
+              private val noteCount = IntArray(NUM_KEYS)                     // fingers per key
+
+              private val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(238, 238, 245) }
+              private val whiteDownPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(170, 136, 255) }
+              private val blackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(28, 28, 36) }
+              private val blackDownPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(120, 90, 210) }
+              private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.rgb(90, 90, 110); style = Paint.Style.STROKE; strokeWidth = 2f
+              }
+              private val rect = RectF()
+
+              private fun whiteW() = width / WHITE_OFFSETS.size.toFloat()
+              private fun blackW() = whiteW() * 0.6f
+              private fun blackH() = height * 0.62f
+
+              private fun noteAt(x: Float, y: Float): Int {
+                  val ww = whiteW()
+                  val bw = blackW()
+                  val cx = x.coerceIn(0f, width - 1f)
+                  val cy = y.coerceIn(0f, height - 1f)
+                  if (cy < blackH()) {
+                      for (i in BLACK_OFFSETS.indices) {
+                          val center = (BLACK_AFTER_WHITE[i] + 1) * ww
+                          if (cx >= center - bw / 2f && cx <= center + bw / 2f) return BASE_NOTE + BLACK_OFFSETS[i]
+                      }
+                  }
+                  val idx = (cx / ww).toInt().coerceIn(0, WHITE_OFFSETS.size - 1)
+                  return BASE_NOTE + WHITE_OFFSETS[idx]
+              }
+
+              private fun press(pointerId: Int, note: Int) {
+                  pointerNote[pointerId] = note
+                  val k = note - BASE_NOTE
+                  if (noteCount[k]++ == 0) onNoteOn(note)
+              }
+
+              private fun release(pointerId: Int) {
+                  val note = pointerNote.remove(pointerId) ?: return
+                  val k = note - BASE_NOTE
+                  if (noteCount[k] > 0 && --noteCount[k] == 0) onNoteOff(note)
+              }
+
+              fun releaseAll() {
+                  for (id in pointerNote.keys.toList()) release(id)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val ww = whiteW()
+                  val bw = blackW()
+                  for (i in WHITE_OFFSETS.indices) {
+                      val down = noteCount[WHITE_OFFSETS[i]] > 0
+                      rect.set(i * ww, 0f, (i + 1) * ww, height.toFloat())
+                      canvas.drawRect(rect, if (down) whiteDownPaint else whitePaint)
+                      canvas.drawRect(rect, linePaint)
+                  }
+                  for (i in BLACK_OFFSETS.indices) {
+                      val center = (BLACK_AFTER_WHITE[i] + 1) * ww
+                      val down = noteCount[BLACK_OFFSETS[i]] > 0
+                      rect.set(center - bw / 2f, 0f, center + bw / 2f, blackH())
+                      canvas.drawRect(rect, if (down) blackDownPaint else blackPaint)
+                  }
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                          parent?.requestDisallowInterceptTouchEvent(true)
+                          val i = e.actionIndex
+                          press(e.getPointerId(i), noteAt(e.getX(i), e.getY(i)))
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          // Glissando: a finger sliding onto another key releases the old one and plays the new one.
+                          for (i in 0 until e.pointerCount) {
+                              val id = e.getPointerId(i)
+                              val note = noteAt(e.getX(i), e.getY(i))
+                              if (pointerNote[id] != note) {
+                                  release(id)
+                                  press(id, note)
+                              }
+                          }
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                          release(e.getPointerId(e.actionIndex))
+                          if (e.actionMasked == MotionEvent.ACTION_UP) parent?.requestDisallowInterceptTouchEvent(false)
+                      }
+                      MotionEvent.ACTION_CANCEL -> {
+                          releaseAll()
+                          parent?.requestDisallowInterceptTouchEvent(false)
+                      }
+                      else -> return super.onTouchEvent(e)
+                  }
+                  invalidate()
+                  return true
+              }
+          }
+
+          // ─── Activity ────────────────────────────────────────────────────────────────
+
+          class MainActivity : Activity() {
+
+              private val knobs = ArrayList<KnobView>()
+              private lateinit var keyboard: KeyboardView
+              private lateinit var recButton: Button
+
+              private var engineConfigured = false
+              @Volatile private var recording = false
+              private var recThread: Thread? = null
+
+              private fun dp(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
+
+              private fun knob(
+                  label: String, def: Float,
+                  format: (Float) -> String, apply: (Float) -> Unit
+              ): KnobView {
+                  val k = KnobView(this, label, def, format, apply)
+                  knobs.add(k)
+                  return k
+              }
+
+              private fun row(vararg views: View?): LinearLayout {
+                  val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  for (v in views) {
+                      val child = v ?: View(this)
+                      r.addView(child, LinearLayout.LayoutParams(0, dp(140f), 1f))
+                  }
+                  return r
+              }
+
+              private fun section(text: String) = TextView(this).apply {
+                  this.text = text
+                  setTextColor(Color.rgb(170, 136, 255))
+                  textSize = 13f
+                  typeface = Typeface.DEFAULT_BOLD
+                  setPadding(dp(12f), dp(14f), dp(12f), dp(2f))
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+
+                  // Knobs (norm 0…1 → engine parameters)
+                  val fm = knob("OSC 1 -> FM <- OSC 2", 0.57f, ::percent) { x ->
+                      NativeBridge.setParam("osc_1_distortion_amount", x.pow(1.5f))
+                  }
+                  val osc1Level = knob("OSC 1 Level", 0.80f, ::percent) { x ->
+                      NativeBridge.setParam("osc_1_level", x)
+                  }
+                  val osc2Level = knob("OSC 2 Level", 0.0f, ::percent) { x ->
+                      NativeBridge.setParam("osc_2_level", x)
+                  }
+                  val osc2Transpose = knob("OSC 2 Transpose", (12 + 48) / 96f, ::transposeLabel) { x ->
+                      NativeBridge.setParam("osc_2_transpose", transposeSemitones(x).toFloat())
+                  }
+                  val cutoff = knob("Filter 1 Cutoff", (100f - CUTOFF_MIN_NOTE) / (CUTOFF_MAX_NOTE - CUTOFF_MIN_NOTE), ::cutoffLabel) { x ->
+                      NativeBridge.setParam("filter_1_cutoff", cutoffNote(x))
+                  }
+                  val resonance = knob("Filter 1 Resonance", 0.10f, ::percent) { x ->
+                      NativeBridge.setParam("filter_1_resonance", x)
+                  }
+                  val envDecay = knob("Env 1 Decay", 1.0f / ENV_TIME_MAX, ::envLabel) { x ->
+                      NativeBridge.setParam("env_1_decay", x * ENV_TIME_MAX)
+                  }
+
+                  val content = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(8f), dp(12f), dp(8f), dp(12f))
+                  }
+
+                  content.addView(TextView(this).apply {
+                      text = "SerVital"
+                      setTextColor(Color.WHITE)
+                      textSize = 24f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setPadding(dp(12f), 0, dp(12f), dp(8f))
+                  })
+
+                  recButton = Button(this).apply {
+                      text = "REC AUDIO (.WAV PARA BANDLAB)"
+                      isEnabled = false
+                      setOnClickListener { if (recording) stopRecording() else startRecording() }
+                  }
+                  content.addView(recButton, LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+                  content.addView(section("OSCILADORES"))
+                  content.addView(row(fm, osc1Level, osc2Level))
+                  content.addView(row(osc2Transpose, null, null))
+                  content.addView(section("FILTRO 1 / ENV 1"))
+                  content.addView(row(cutoff, resonance, envDecay))
 
                   val scroll = ScrollView(this).apply {
-                      layoutParams = LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-                      )
-                  }
-                  val controlsContainer = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(0, 24, 0, 24)
+                      isFillViewport = false
+                      addView(content, ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                   }
 
-                  addSlider(controlsContainer, "OSC 1 -> FM <- OSC 2 (Calibrado 57%)", 57, 100) { pct ->
-                      val norm = pct / 100f
-                      val curved = norm.pow(1.5f)
-                      nativeSetParam("osc_1_distortion_type", 2f)
-                      nativeSetParam("osc_1_distortion_amount", curved)
-                  }
-
-                  addSlider(controlsContainer, "OSC 1 Level", 80, 100) { pct ->
-                      nativeSetParam("osc_1_on", 1f)
-                      nativeSetParam("osc_1_level", pct / 100f)
-                  }
-
-                  addSlider(controlsContainer, "OSC 2 Level (0% = Modulador puro)", 0, 100) { pct ->
-                      nativeSetParam("osc_2_on", 1f)
-                      nativeSetParam("osc_2_level", pct / 100f)
-                  }
-
-                  addSlider(controlsContainer, "OSC 2 Transpose (+12 st)", 60, 96) { valRaw ->
-                      val st = valRaw - 48f
-                      nativeSetParam("osc_2_transpose", st)
-                  }
-
-                  addSlider(controlsContainer, "Filter 1 Cutoff", 75, 100) { pct ->
-                      nativeSetParam("filter_1_on", 1f)
-                      nativeSetParam("filter_1_cutoff", 20f + (pct / 100f) * 116f)
-                  }
-
-                  addSlider(controlsContainer, "Filter 1 Resonance", 20, 100) { pct ->
-                      nativeSetParam("filter_1_resonance", pct / 100f)
-                  }
-
-                  addSlider(controlsContainer, "Env 1 Decay (ms)", 30, 100) { pct ->
-                      nativeSetParam("env_1_decay", 0.05f + (pct / 100f) * 2.0f)
-                  }
-
-                  scroll.addView(controlsContainer)
-                  root.addView(scroll)
-
-                  val keyboardRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      layoutParams = LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT, 220
-                      )
-                  }
-                  val notes = listOf(
-                      36 to "C2", 38 to "D2", 40 to "E2", 41 to "F2",
-                      43 to "G2", 45 to "A2", 47 to "B2", 48 to "C3"
+                  keyboard = KeyboardView(
+                      this,
+                      onNoteOn = { note -> NativeBridge.noteOn(note, 0.8f) },
+                      onNoteOff = { note -> NativeBridge.noteOff(note) }
                   )
-                  for ((midiNote, label) in notes) {
-                      val key = Button(this).apply {
-                          text = label
-                          setTextColor(Color.BLACK)
-                          setBackgroundColor(Color.WHITE)
-                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                              setMargins(4, 0, 4, 0)
-                          }
-                          setOnTouchListener { _, event ->
-                              when (event.action) {
-                                  MotionEvent.ACTION_DOWN -> {
-                                      setBackgroundColor(Color.parseColor("#38BDF8"))
-                                      nativeNoteOn(midiNote, 1.0f)
-                                  }
-                                  MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                      setBackgroundColor(Color.WHITE)
-                                      nativeNoteOff(midiNote)
-                                  }
-                              }
-                              true
-                          }
-                      }
-                      keyboardRow.addView(key)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.rgb(18, 18, 24))
                   }
-                  root.addView(keyboardRow)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  root.addView(keyboard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190f)))
                   setContentView(root)
-              }
-
-              private fun addSlider(parent: LinearLayout, labelText: String, initial: Int, max: Int, onChange: (Int) -> Unit) {
-                  val label = TextView(this).apply {
-                      text = "$labelText: $initial"
-                      setTextColor(Color.WHITE)
-                      textSize = 14f
-                      setPadding(0, 16, 0, 4)
-                  }
-                  val seek = SeekBar(this).apply {
-                      this.max = max
-                      this.progress = initial
-                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                          override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                              label.text = "$labelText: $progress"
-                              onChange(progress)
-                          }
-                          override fun onStartTrackingTouch(sb: SeekBar?) {}
-                          override fun onStopTrackingTouch(sb: SeekBar?) {}
-                      })
-                  }
-                  parent.addView(label)
-                  parent.addView(seek)
-                  onChange(initial)
-              }
-
-              private fun copyBundledWavetables() {
-                  val outDir = File(filesDir, "Wavetables")
-                  if (!outDir.exists()) outDir.mkdirs()
-                  val files = assets.list("Wavetables") ?: return
-                  for (name in files) {
-                      val dest = File(outDir, name)
-                      if (!dest.exists()) {
-                          assets.open("Wavetables/$name").use { input ->
-                              dest.outputStream().use { output -> input.copyTo(output) }
-                          }
-                      }
-                  }
-              }
-
-              private fun exportToDownloads(sourceFile: File) {
-                  val fileName = sourceFile.name
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      val values = ContentValues().apply {
-                          put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                          put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
-                          put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                      }
-                      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                      if (uri != null) {
-                          contentResolver.openOutputStream(uri)?.use { out ->
-                              sourceFile.inputStream().use { it.copyTo(out) }
-                          }
-                          Toast.makeText(this, "Guardado en Descargas: $fileName", Toast.LENGTH_LONG).show()
-                      }
-                  }
               }
 
               override fun onResume() {
                   super.onResume()
-                  nativeStartAudio()
+                  if (!NativeBridge.start()) {
+                      Toast.makeText(this, "No se pudo abrir el audio (Oboe)", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  recButton.isEnabled = true
+                  if (!engineConfigured) {
+                      engineConfigured = true
+                      configureEngine()
+                  }
               }
 
               override fun onPause() {
-                  nativeStopAudio()
+                  if (recording) stopRecording()
+                  keyboard.releaseAll()
+                  NativeBridge.allNotesOff()
+                  NativeBridge.stop()
                   super.onPause()
               }
+
+              // ─── Engine setup ────────────────────────────────────────────────────────
+
+              private fun configureEngine() {
+                  NativeBridge.setParam("osc_1_on", 1f)
+                  NativeBridge.setParam("osc_2_on", 1f)
+                  NativeBridge.setParam("osc_1_distortion_type", OSC1_FM_FROM_OSC2)
+                  // With sustain at 1.0 the decay stage is inaudible: give ENV 1 a sustain so DECAY is audible.
+                  NativeBridge.setParam("env_1_sustain", 0.5f)
+                  for (k in knobs) k.emit()
+                  Thread { loadWavetables() }.start()
+              }
+
+              private fun readAsset(path: String): String =
+                  assets.open(path).bufferedReader().use { it.readText() }
+
+              private fun loadWavetables() {
+                  try {
+                      val files = assets.list("Wavetables")?.filter { it.endsWith(".vitaltable") } ?: emptyList()
+                      if (files.isEmpty()) return
+                      val osc1File = listOf("Analog_Basic_Shapes.vitaltable", "Basic Shapes.vitaltable")
+                          .firstOrNull { it in files } ?: files.first()
+                      val osc2File = if ("Pure_Sine.vitaltable" in files) "Pure_Sine.vitaltable" else osc1File
+                      NativeBridge.loadWavetable(0, readAsset("Wavetables/$osc1File"))
+                      NativeBridge.loadWavetable(1, readAsset("Wavetables/$osc2File"))
+                  } catch (e: Exception) {
+                      runOnUiThread {
+                          Toast.makeText(this, "Wavetables: ${e.message}", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              // ─── WAV recording → MediaStore.Downloads ────────────────────────────────
+
+              private fun wavHeader(sampleRate: Int, dataBytes: Long): ByteArray {
+                  val b = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                  b.put("RIFF".toByteArray(Charsets.US_ASCII))
+                  b.putInt((36 + dataBytes).toInt())
+                  b.put("WAVE".toByteArray(Charsets.US_ASCII))
+                  b.put("fmt ".toByteArray(Charsets.US_ASCII))
+                  b.putInt(16)
+                  b.putShort(1.toShort())                    // PCM
+                  b.putShort(2.toShort())                    // stereo
+                  b.putInt(sampleRate)
+                  b.putInt(sampleRate * 4)                   // byte rate
+                  b.putShort(4.toShort())                    // block align
+                  b.putShort(16.toShort())                   // bits per sample
+                  b.put("data".toByteArray(Charsets.US_ASCII))
+                  b.putInt(dataBytes.toInt())
+                  return b.array()
+              }
+
+              private fun startRecording() {
+                  val name = "SerVital_" +
+                      SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".wav"
+                  val values = ContentValues().apply {
+                      put(MediaStore.Downloads.DISPLAY_NAME, name)
+                      put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+                      put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                      put(MediaStore.Downloads.IS_PENDING, 1)
+                  }
+                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                  val pfd = uri?.let { contentResolver.openFileDescriptor(it, "rw") }
+                  if (uri == null || pfd == null) {
+                      Toast.makeText(this, "No se pudo crear el archivo en Descargas", Toast.LENGTH_LONG).show()
+                      return
+                  }
+
+                  val sampleRate = NativeBridge.getSampleRate()
+                  recording = true
+                  recButton.text = "■ DETENER Y GUARDAR .WAV"
+
+                  recThread = Thread {
+                      var dataBytes = 0L
+                      var error: String? = null
+                      try {
+                          val fos = FileOutputStream(pfd.fileDescriptor)
+                          val ch = fos.channel
+                          ch.write(ByteBuffer.wrap(wavHeader(sampleRate, 0L)))          // placeholder header
+                          NativeBridge.setRecording(true)
+
+                          val shorts = ShortArray(16384)
+                          val bytes = ByteBuffer.allocate(shorts.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                          var stopped = false
+                          while (true) {
+                              if (!recording && !stopped) {
+                                  NativeBridge.setRecording(false)
+                                  stopped = true
+                              }
+                              val n = NativeBridge.readRecorded(shorts)
+                              if (n > 0) {
+                                  bytes.clear()
+                                  for (i in 0 until n) bytes.putShort(shorts[i])
+                                  bytes.flip()
+                                  while (bytes.hasRemaining()) ch.write(bytes)
+                                  dataBytes += n * 2L
+                              } else if (stopped) {
+                                  break
+                              } else {
+                                  Thread.sleep(15)
+                              }
+                          }
+                          ch.position(0)
+                          ch.write(ByteBuffer.wrap(wavHeader(sampleRate, dataBytes)))   // final header
+                          ch.force(true)
+                      } catch (e: Exception) {
+                          error = e.message ?: e.javaClass.simpleName
+                          NativeBridge.setRecording(false)
+                      } finally {
+                          try { pfd.close() } catch (_: Exception) {}
+                          try {
+                              val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                              contentResolver.update(uri, done, null, null)
+                          } catch (_: Exception) {}
+                      }
+                      runOnUiThread {
+                          recording = false
+                          recButton.isEnabled = true
+                          recButton.text = "REC AUDIO (.WAV PARA BANDLAB)"
+                          val msg = if (error == null) "Guardado en Descargas: $name" else "Error al grabar: $error"
+                          Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                      }
+                  }.also { it.start() }
+              }
+
+              private fun stopRecording() {
+                  recording = false                       // the writer thread drains, patches the header and finishes
+                  recButton.isEnabled = false
+                  recButton.text = "GUARDANDO…"
+              }
           }
-          EOF
+          SERVITAL_EOF
 
-      - name: Build SerVital Android APK
-        run: gradle assembleDebug --no-daemon
+      - name: Copy *.vitaltable to app/src/main/assets/Wavetables
+        run: |
+          mkdir -p app/src/main/assets/Wavetables
+          count=0
+          while IFS= read -r -d '' f; do
+            cp -v "$f" app/src/main/assets/Wavetables/
+            count=$((count + 1))
+          done < <(find . -type f -name '*.vitaltable' \
+                     -not -path './app/*' -not -path './.git/*' -not -path '*/build/*' -print0)
+          echo "Copied $count wavetable(s)"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::No *.vitaltable found in the repository; the app will start with the default saw"
+          fi
 
-      - name: Upload APK Artifact
+      - name: Build debug APK (arm64-v8a)
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: SerVital-Android-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-
+          if-no-files-found: error
