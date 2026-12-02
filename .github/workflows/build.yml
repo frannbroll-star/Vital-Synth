@@ -14,6 +14,7 @@ jobs:
 
       - name: Organize Android project files
         run: |
+          printf "android.useAndroidX=true\n" > gradle.properties
           mkdir -p app/src/main/cpp app/src/main/java/com/vitalsynth app/src/main/assets/Wavetables
           [ -f app_build.gradle.kts ] && mv app_build.gradle.kts app/build.gradle.kts
           [ -f AndroidManifest.xml ] && mv AndroidManifest.xml app/src/main/AndroidManifest.xml
