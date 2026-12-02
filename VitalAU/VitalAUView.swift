@@ -659,17 +659,17 @@ final class VitalAUViewModel: ObservableObject {
     }
 
     static let fmDistortionTypes: Set<Int> = [7, 8, 9]
-    static let serumFMScale: Float = 0.68
+    static let serumFMScale: Float = 1.0
     static let serumFMModGain: Float = 1.0
 
     static func serumFMCurve(_ u: Float) -> Float {
         let clamped = min(max(u, 0), 1)
-        return serumFMScale * powf(clamped, 0.8)
+        return serumFMScale * powf(clamped, 1.5)
     }
 
     static func serumFMInverse(_ y: Float) -> Float {
         let clamped = min(max(y, 0), serumFMScale)
-        return powf(clamped / serumFMScale, 1.25)
+        return powf(clamped / serumFMScale, 1.0/1.5)
     }
 
 
