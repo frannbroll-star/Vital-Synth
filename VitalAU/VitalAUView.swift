@@ -1,4 +1,3 @@
-//
 //  VitalAUView.swift
 //  VitalAU
 //
@@ -103,7 +102,7 @@ final class VitalAUViewModel: ObservableObject {
     // MARK: Filters
     @Published var filter1On = true
     @Published var filterCutoff: Float = 100
-    @Published var filterResonance: Float = 0.5
+    @Published var filterResonance: Float = 0.10
     @Published var filterDrive: Float = 0
     @Published var filterModel = 0
     @Published var filter1Blend: Float = 0
@@ -111,7 +110,7 @@ final class VitalAUViewModel: ObservableObject {
 
     @Published var filter2On: Bool = false
     @Published var filter2Cutoff: Float = 100
-    @Published var filter2Resonance: Float = 0.5
+    @Published var filter2Resonance: Float = 0.10
     @Published var filter2Drive: Float = 0
     @Published var filter2Model = 0
     @Published var filter2Blend: Float = 0
@@ -663,20 +662,44 @@ final class VitalAUViewModel: ObservableObject {
 
     /// Distortion types 7, 8 and 9 are the FM modes.
     static let fmDistortionTypes: Set<Int> = [7, 8, 9]
-    static let serumFMScale: Float = 0.70
+    static let serumFMScale: Float = 0.62
     /// Extra travel of matrix modulation into an AMT in FM mode (knob position is unaffected).
-    static let serumFMModGain: Float = 2.4
+    static let serumFMModGain: Float = 1.0
 
-    /// Exact Serum curve: sign(u) * |u|^2 * 0.70
+    /// Serum curve: sign(u) * 0.62 * |u|^2.1 (u = 0.57 → first Bessel null, ~2.39 rad).
     static func serumFMCurve(_ u: Float) -> Float {
         let sign: Float = u > 0 ? 1 : (u < 0 ? -1 : 0)
-        return sign * pow(abs(u), 2.0) * serumFMScale
+        let clamped = min(1, abs(u))
+        return sign * serumFMScale * powf(clamped, 2.1)
     }
 
-    /// Inverse of the curve, used to place knobs and sliders from engine values.
+    /// Exact inverse of the curve, used to place knobs and sliders from engine values.
     static func serumFMInverse(_ e: Float) -> Float {
         let sign: Float = e > 0 ? 1 : (e < 0 ? -1 : 0)
-        return sign * min(1, sqrt(abs(e) / serumFMScale))
+        let clamped = min(abs(e), serumFMScale)
+        return sign * powf(clamped / serumFMScale, 1.0 / 2.1)
+    }
+
+    // MARK: Filter cutoff range (synced with VitalAUComponents.swift)
+
+    /// Knob 0…1 spans FilterSlope.cutoffMinNote…cutoffMaxNote (15.51318 = 20 Hz … 136),
+    /// while the engine normalises matrix amounts over its full 8…136 MIDI range (128).
+    static let cutoffEngineSpan: Float = 128
+    static let cutoffPanelSpan: Float = FilterSlope.cutoffMaxNote - FilterSlope.cutoffMinNote
+    static let cutoffModScale: Float = cutoffPanelSpan / cutoffEngineSpan
+
+    static func isFilterCutoff(_ destination: String) -> Bool {
+        destination == "filter_1_cutoff" || destination == "filter_2_cutoff"
+    }
+
+    /// MIDI note held by the view model → knob position 0…1.
+    static func cutoffKnobPosition(fromNote note: Float) -> Float {
+        min(1, max(0, (note - FilterSlope.cutoffMinNote) / cutoffPanelSpan))
+    }
+
+    /// Knob position 0…1 → MIDI note held by the view model.
+    static func cutoffNote(fromKnob v: Float) -> Float {
+        FilterSlope.cutoffMinNote + min(1, max(0, v)) * cutoffPanelSpan
     }
 
     private func distortionTypeFor(osc: Int) -> Int {
@@ -718,6 +741,9 @@ final class VitalAUViewModel: ObservableObject {
     /// (serumFMCurve(clamp(u + ui)) - serumFMCurve(u)) * serumFMModGain, clamped to -1…1
     /// (same formula for ui >= 0 and ui < 0).
     private func engineModAmount(_ ui: Float, destination: String) -> Float {
+        if Self.isFilterCutoff(destination) {
+            return max(-1, min(1, ui * Self.cutoffModScale))
+        }
         guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return ui }
         let u = distortionAmountFor(osc: osc)
         let delta = Self.serumFMCurve(max(0, min(1, u + ui))) - Self.serumFMCurve(u)
@@ -726,6 +752,10 @@ final class VitalAUViewModel: ObservableObject {
 
     /// Inverse of `engineModAmount` for the current knob position `u`.
     private func uiModAmount(_ engineValue: Float, destination: String) -> Float {
+        if Self.isFilterCutoff(destination) {
+            if engineValue == 0 { return 0 }
+            return max(-1, min(1, engineValue / Self.cutoffModScale))
+        }
         guard let osc = distortionOsc(for: destination), isFMMode(osc: osc) else { return engineValue }
         if engineValue == 0 { return 0 }
         let u = distortionAmountFor(osc: osc)
@@ -1233,7 +1263,9 @@ final class VitalAUViewModel: ObservableObject {
         } else if !isModulationConnected(source: source, destination: destination) {
             return
         }
-        au.setModulationAmount(amount, source: source, destination: destination)
+        au.setModulationAmount(Self.isFilterCutoff(destination)
+                               ? engineModAmount(amount, destination: destination) : amount,
+                               source: source, destination: destination)
     }
     func setLfo1Rate(_ v: Float) { setLfoRate(0, v) }
     func setLfo1Amount(_ v: Float) { setLfoAmount(0, v) }
@@ -1609,6 +1641,8 @@ final class VitalAUViewModel: ObservableObject {
         forgetFilterSlopes()
         setFilter1Style(0); setFilter2Style(0)
         setFilter1Blend(0); setFilter2Blend(0)
+        setFilterResonance(0.10); setFilter2Resonance(0.10)
+        eng("filter_1_mix", 1.0)
         setSampleDestination(3); setFilter2FromFilter1(false)
         au.setFilterOn(1, true); au.setFilterOn(2, false)
         filter1On = true; filter2On = false
@@ -2060,8 +2094,8 @@ struct VitalAUView: View {
         FilterSection(
             filterNumber: 1, accentColor: VitalColors.warmOrange,
             isOn: Binding(get: { viewModel.filter1On }, set: { viewModel.setFilter1On($0) }),
-            cutoff: Binding(get: { (viewModel.filterCutoff - 8) / 128 },
-                            set: { viewModel.setFilterCutoff($0 * 128 + 8) }),
+            cutoff: Binding(get: { VitalAUViewModel.cutoffKnobPosition(fromNote: viewModel.filterCutoff) },
+                            set: { viewModel.setFilterCutoff(VitalAUViewModel.cutoffNote(fromKnob: $0)) }),
             resonance: Binding(get: { viewModel.filterResonance }, set: { viewModel.setFilterResonance($0) }),
             drive: Binding(get: { viewModel.filterDrive }, set: { viewModel.setFilterDrive($0) }),
             model: Binding(get: { viewModel.filterModel }, set: { viewModel.setFilterModel($0) }),
@@ -2077,8 +2111,8 @@ struct VitalAUView: View {
         FilterSection(
             filterNumber: 2, accentColor: VitalColors.warmOrange,
             isOn: Binding(get: { viewModel.filter2On }, set: { viewModel.setFilter2On($0) }),
-            cutoff: Binding(get: { (viewModel.filter2Cutoff - 8) / 128 },
-                            set: { viewModel.setFilter2Cutoff($0 * 128 + 8) }),
+            cutoff: Binding(get: { VitalAUViewModel.cutoffKnobPosition(fromNote: viewModel.filter2Cutoff) },
+                            set: { viewModel.setFilter2Cutoff(VitalAUViewModel.cutoffNote(fromKnob: $0)) }),
             resonance: Binding(get: { viewModel.filter2Resonance }, set: { viewModel.setFilter2Resonance($0) }),
             drive: Binding(get: { viewModel.filter2Drive }, set: { viewModel.setFilter2Drive($0) }),
             model: Binding(get: { viewModel.filter2Model }, set: { viewModel.setFilter2Model($0) }),
