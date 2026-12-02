@@ -658,8 +658,10 @@ final class VitalAUViewModel: ObservableObject {
         for n in 0..<3 { refreshDisplayFrames(oscillatorIndex: n) }
     }
 
-    static let fmDistortionTypes: Set<Int> = [7, 8, 9]
+        static let fmDistortionTypes: Set<Int> = [7, 8, 9]
+    static let serumFMScale: Float = 1.0
     static let serumFMModGain: Float = 1.0
+
 
     static func serumFMCurve(_ u: Float) -> Float {
         let clamped = min(max(u, 0), 1)
