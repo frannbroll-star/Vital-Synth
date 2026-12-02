@@ -85,5 +85,3 @@ target_compile_options(VitalEngine PRIVATE
     # __APPLE__ is already set by the toolchain on iOS
 )
 
-# Accelerate framework provides vDSP FFT used in fourier_transform.h on Apple
-target_link_libraries(VitalEngine PUBLIC "-framework Accelerate")
