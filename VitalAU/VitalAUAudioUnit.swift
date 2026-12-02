@@ -88,6 +88,93 @@ public class VitalAUAudioUnit: AUAudioUnit {
     private let loadQueue = DispatchQueue(label: "com.vitalsynth.au.wavetableLoad", qos: .userInitiated)
     private lazy var _renderBlock: AUInternalRenderBlock = self.makeRenderBlock()
 
+    // MARK: - Parameter smoothing (audio-thread state)
+
+    /// Smoothed engine parameters. Slots 0…3 = filters, 4…6 = OSC 1…3 distortion amount.
+    private static let smoothedNames: [String] = [
+        "filter_1_cutoff", "filter_1_resonance", "filter_2_cutoff", "filter_2_resonance",
+        "osc_1_distortion_amount", "osc_2_distortion_amount", "osc_3_distortion_amount"
+    ]
+    private static let smoothedCount = 7
+    /// The render block advances the smoothers in slices of this many frames.
+    private static let smoothSliceFrames = 32
+    private static let smoothSlotByName: [String: Int] = {
+        var m: [String: Int] = [:]
+        for (i, n) in smoothedNames.enumerated() { m[n] = i }
+        return m
+    }()
+    private static let distortionTypeSlotByName: [String: Int] = [
+        "osc_1_distortion_type": 0, "osc_2_distortion_type": 1, "osc_3_distortion_type": 2
+    ]
+    /// Preallocated once: the render block never allocates. Targets are written by the
+    /// main thread, `smoothState` is owned by the render thread (aligned 32-bit accesses).
+    private let smoothTargets: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 7)
+        p.initialize(repeating: 0, count: 7); return p
+    }()
+    private let smoothState: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 7)
+        p.initialize(repeating: 0, count: 7); return p
+    }()
+    /// osc_N_distortion_type mirror (FM detection on Note On).
+    private let smoothTypes: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 3)
+        p.initialize(repeating: 0, count: 3); return p
+    }()
+    /// [0] = Note On counter written by the on-screen keyboard (main thread),
+    /// [1] = last value handled by the render thread.
+    private let smoothFlags: UnsafeMutablePointer<Int32> = {
+        let p = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
+        p.initialize(repeating: 0, count: 2); return p
+    }()
+    /// One-pole lowpass, ~2 ms: coeff = 1 - exp(-1 / (0.002 * sampleRate)) per sample.
+    private var smoothCoeff: Float = 1 - expf(-1 / (0.002 * 44100))
+    /// The same filter advanced `smoothSliceFrames` samples at once: 1 - (1 - coeff)^frames.
+    private var smoothSliceCoeff: Float = 1 - powf(1 - (1 - expf(-1 / (0.002 * 44100))), 32)
+
+    deinit {
+        smoothTargets.deallocate(); smoothState.deallocate()
+        smoothTypes.deallocate(); smoothFlags.deallocate()
+    }
+
+    /// Single entry point for engine writes of the smoothed names. With a live engine the
+    /// render block moves the engine value toward the target; before the engine is live
+    /// (allocation) the value is pushed directly and the smoother is seeded with it.
+    private func writeEngine(_ name: String, _ value: Float, to w: VitalEngineWrapper?) {
+        if let slot = Self.smoothSlotByName[name] {
+            smoothTargets[slot] = value
+            if let w = w, wrapper == nil {
+                smoothState[slot] = value
+                w.setParameter(name, value: value)
+            }
+            return
+        }
+        if let t = Self.distortionTypeSlotByName[name] { smoothTypes[t] = value }
+        w?.setParameter(name, value: value)
+    }
+
+    /// Smoothed names report their target, not the engine value that is still ramping.
+    private func readEngine(_ name: String, from w: VitalEngineWrapper) -> Float {
+        if let slot = Self.smoothSlotByName[name] { return smoothTargets[slot] }
+        return w.getParameter(name)
+    }
+
+    /// Note On with FM active and amount > 0: restart the amount ramp from 0 (~2 ms).
+    @inline(__always)
+    private static func resetFMSmoothing(_ w: VitalEngineWrapper,
+                                         targets: UnsafeMutablePointer<Float>,
+                                         state: UnsafeMutablePointer<Float>,
+                                         types: UnsafeMutablePointer<Float>,
+                                         names: [String]) {
+        for i in 0..<3 {
+            guard types[i].isFinite else { continue }
+            let type = Int(types[i].rounded())
+            guard type >= 7, type <= 9, targets[4 + i] > 0, state[4 + i] != 0 else { continue }
+            state[4 + i] = 0
+            w.setParameter(names[4 + i], value: 0)
+        }
+    }
+
     // MARK: - Lifecycle
 
     public override init(componentDescription: AudioComponentDescription,
@@ -110,6 +197,15 @@ public class VitalAUAudioUnit: AUAudioUnit {
         try super.allocateRenderResources()
         let sr = outputBus.format.sampleRate
         let w  = VitalEngineWrapper(sampleRate: sr)
+        // Smoothing: coefficient for this sample rate, smoothers seeded from the new engine.
+        smoothCoeff = 1 - expf(-1 / (0.002 * Float(sr)))
+        smoothSliceCoeff = 1 - powf(1 - smoothCoeff, Float(Self.smoothSliceFrames))
+        for (i, name) in Self.smoothedNames.enumerated() {
+            let v = w.getParameter(name)
+            smoothTargets[i] = v; smoothState[i] = v
+        }
+        for i in 0..<3 { smoothTypes[i] = w.getParameter("osc_\(i + 1)_distortion_type") }
+        smoothFlags[1] = smoothFlags[0]
         // Address order: 33–35 (wave frame) must win over 4/9/14 (waveform).
         for (addr, val) in paramValues.sorted(by: { $0.key < $1.key }) {
             applyParam(addr: addr, value: val, to: w)
@@ -131,13 +227,27 @@ public class VitalAUAudioUnit: AUAudioUnit {
 
     private func makeRenderBlock() -> AUInternalRenderBlock {
         return { [weak self] _, _, frameCount, _, outputData, realtimeEventListHead, _ in
-            guard let w = self?.wrapper else { return noErr }
+            guard let s = self, let w = s.wrapper else { return noErr }
 
             let ablp = UnsafeMutableAudioBufferListPointer(outputData)
             let n    = Int(frameCount)
             guard ablp.count >= 2,
                   let l = ablp[0].mData?.assumingMemoryBound(to: Float.self),
                   let r = ablp[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+
+            // Preallocated smoothing state (no allocations on this thread).
+            let targets = s.smoothTargets
+            let state   = s.smoothState
+            let types   = s.smoothTypes
+            let flags   = s.smoothFlags
+            let names   = VitalAUAudioUnit.smoothedNames
+
+            // Note On from the on-screen keyboard (main thread) restarts the FM ramp too.
+            if flags[0] != flags[1] {
+                flags[1] = flags[0]
+                VitalAUAudioUnit.resetFMSmoothing(w, targets: targets, state: state,
+                                                  types: types, names: names)
+            }
 
             var event = realtimeEventListHead?.pointee
             while event != nil {
@@ -147,6 +257,8 @@ public class VitalAUAudioUnit: AUAudioUnit {
                     let channel = Int32((m.data.0 & 0x0F)) + 1
                     switch status {
                     case 0x90 where m.data.2 > 0:
+                        VitalAUAudioUnit.resetFMSmoothing(w, targets: targets, state: state,
+                                                          types: types, names: names)
                         w.note(on: Int32(m.data.1), velocity: Float(m.data.2) / 127.0, channel: channel)
                     case 0x80, 0x90:
                         w.noteOff(Int32(m.data.1), lift: 0, channel: channel)
@@ -163,7 +275,26 @@ public class VitalAUAudioUnit: AUAudioUnit {
                 else { event = nil }
             }
 
-            w.render(intoLeft: l, right: r, numFrames: Int32(n))
+            // One-pole lowpass (~2 ms) on filter cutoff/resonance and FM distortion amount,
+            // advanced in short slices so it also works with large host buffers.
+            let slice = VitalAUAudioUnit.smoothSliceFrames
+            var off = 0
+            while off < n {
+                let k = min(slice, n - off)
+                let a: Float = (k == slice) ? s.smoothSliceCoeff : 1 - powf(1 - s.smoothCoeff, Float(k))
+                for i in 0..<VitalAUAudioUnit.smoothedCount {
+                    let t = targets[i]
+                    var v = state[i]
+                    if t.isFinite && v != t {
+                        v += a * (t - v)
+                        if abs(t - v) < 1e-4 * max(1, abs(t)) { v = t }
+                        state[i] = v
+                        w.setParameter(names[i], value: v)
+                    }
+                }
+                w.render(intoLeft: l + off, right: r + off, numFrames: Int32(k))
+                off += k
+            }
             return noErr
         }
     }
@@ -174,11 +305,11 @@ public class VitalAUAudioUnit: AUAudioUnit {
 
     func setEngineParameter(_ name: String, value: Float) {
         storeExtra(name, value)
-        wrapper?.setParameter(name, value: value)
+        writeEngine(name, value, to: wrapper)
     }
 
     func getEngineParameter(_ name: String) -> Float {
-        if let w = wrapper { return w.getParameter(name) }
+        if let w = wrapper { return readEngine(name, from: w) }
         modLock.lock()
         defer { modLock.unlock() }
         return engineExtras[name] ?? 0
@@ -199,7 +330,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
         modLock.unlock()
         guard let w = wrapper else { return extras }
         for name in Set(extras.keys).union(Self.requiredExtras) {
-            extras[name] = w.getParameter(name)
+            extras[name] = readEngine(name, from: w)
         }
         modLock.lock()
         engineExtras = extras
@@ -209,13 +340,14 @@ public class VitalAUAudioUnit: AUAudioUnit {
 
     private func applyExtras(_ extras: [String: Float], to w: VitalEngineWrapper) {
         for (name, value) in extras {
-            w.setParameter(name, value: value)
+            writeEngine(name, value, to: w)
         }
     }
 
     // MARK: - Real-time MIDI from on-screen keyboard
 
     func noteOn(note: Int32, velocity: Float) {
+        smoothFlags[0] &+= 1   // the render thread restarts the FM amount ramp
         wrapper?.note(on: note, velocity: velocity, channel: 1)
     }
 
@@ -730,7 +862,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
         for (key, value) in settings where key != "wavetables" {
             if let d = value as? Double {
                 storeExtra(key, Float(d))
-                wrapper?.setParameter(key, value: Float(d))
+                writeEngine(key, Float(d), to: wrapper)
             }
         }
 
@@ -855,7 +987,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
             p(13, "osc3Transpose", "OSC 3 Transpose",   .relativeSemiTones, -48, 48, 0),
             p(14, "osc3WaveForm",  "OSC 3 Waveform",    .indexed,       0, 3,    0.0),
             p(15, "filterCutoff",   "Filter Cutoff",    .midiNoteNumber, 8, 136, 100.0),
-            p(16, "filterRes",      "Filter Resonance", .percent,       0, 1,    0.5),
+            p(16, "filterRes",      "Filter Resonance", .percent,       0, 1,    0.10),
             p(17, "filterDrive",    "Filter Drive",     .percent,       0, 1,    0.0),
             p(18, "filterModel",    "Filter Model",     .indexed,       0, 7,    0.0),
             p(19, "env1Attack",  "ENV1 Attack",  .seconds,    0, 4, 0.003),
@@ -876,7 +1008,7 @@ public class VitalAUAudioUnit: AUAudioUnit {
             p(34, "osc2WaveFrame",  "OSC 2 Wave Frame", .percent, 0, 1, 0.0),
             p(35, "osc3WaveFrame",  "OSC 3 Wave Frame", .percent, 0, 1, 0.0),
             p(36, "filter2Cutoff",  "Filter 2 Cutoff",     .midiNoteNumber, 8, 136, 100.0),
-            p(37, "filter2Res",     "Filter 2 Resonance",  .percent,        0, 1,   0.5),
+            p(37, "filter2Res",     "Filter 2 Resonance",  .percent,        0, 1,   0.10),
             p(38, "filter2Drive",   "Filter 2 Drive",      .percent,        0, 1,   0.0),
             p(39, "filter2Model",   "Filter 2 Model",      .indexed,        0, 7,   0.0),
             p(40, "osc1FilterRoute", "OSC 1 Filter Route", .indexed, 0, 2, 0.0),
@@ -952,8 +1084,8 @@ public class VitalAUAudioUnit: AUAudioUnit {
         case 12: w.setParameter("osc_3_pan",          value: value * 2 - 1)
         case 13: w.setParameter("osc_3_transpose",    value: value)
         case 14: w.setParameter("osc_3_wave_frame",   value: waveFrames[min(Int(value), 4)] * 255.0)
-        case 15: w.setParameter("filter_1_cutoff",    value: value)
-        case 16: w.setParameter("filter_1_resonance", value: value)
+        case 15: writeEngine("filter_1_cutoff", value, to: w)
+        case 16: writeEngine("filter_1_resonance", value, to: w)
         case 17: w.setParameter("filter_1_drive",     value: value * 20.0)
         case 18: w.setParameter("filter_1_model",     value: value)
         case 19: w.setParameter("env_1_attack",       value: value)
@@ -981,8 +1113,8 @@ public class VitalAUAudioUnit: AUAudioUnit {
         case 33: w.setParameter("osc_1_wave_frame",   value: value * 255.0)
         case 34: w.setParameter("osc_2_wave_frame",   value: value * 255.0)
         case 35: w.setParameter("osc_3_wave_frame",   value: value * 255.0)
-        case 36: w.setParameter("filter_2_cutoff",    value: value)
-        case 37: w.setParameter("filter_2_resonance", value: value)
+        case 36: writeEngine("filter_2_cutoff", value, to: w)
+        case 37: writeEngine("filter_2_resonance", value, to: w)
         case 38: w.setParameter("filter_2_drive",     value: value * 20.0)
         case 39: w.setParameter("filter_2_model",     value: value)
         case 40: applyOscRouting(1, route: value, to: w)
