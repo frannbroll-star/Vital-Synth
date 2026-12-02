@@ -1,58 +1,359 @@
-name: Build Vital iOS Unsigned IPA
+name: Build SerVital Android APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [ Android ]
+    paths:
+      - '.github/workflows/android.yml'
+      - 'cpp/**'
+      - 'vial/**'
+      - '*.vitaltable'
 
 jobs:
-  build:
-    runs-on: macos-15-intel
+  build-android:
+    runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
 
-      - name: Build VitalEngine Static Library
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android App Skeleton & Oboe + VitalEngine Bridge
         run: |
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          cmake -B build_engine -S cpp \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build_engine --config Release -j$(sysctl -n hw.ncpu)
-          cp build_engine/libVitalEngine.a lib/libVitalEngine.a
+          mkdir -p app/src/main/java/com/servital/synth
+          mkdir -p app/src/main/cpp
+          mkdir -p app/src/main/assets/Wavetables
+          mkdir -p app/src/main/res/values
 
-      - name: Build Unsigned Archive
-        run: |
-          PROJECT=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/,0' | sed '1d' | sed '/^$/d' | head -n 1 | xargs)
-          xcodebuild -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath build/Vital.xcarchive \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_REQUIRED=NO \
-            CODE_SIGN_ALLOWED=NO \
-            archive
+          cp *.vitaltable app/src/main/assets/Wavetables/ 2>/dev/null || true
 
-      - name: Package IPA
-        run: |
-          mkdir -p Payload
-          cp -R build/Vital.xcarchive/Products/Applications/*.app Payload/
-          mkdir -p "Payload/Vital Synth.app/Wavetables" "Payload/Vital Synth.app/PlugIns/VitalAU.appex/Wavetables"
-          cp *.vitaltable "Payload/Vital Synth.app/Wavetables/" && cp *.vitaltable "Payload/Vital Synth.app/PlugIns/VitalAU.appex/Wavetables/"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload Vital-Synth-Mod.ipa
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SerVital"
+          include ':app'
+          EOF
 
-      - name: Upload IPA Artifact
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.prefabVersion=2.0.0
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.servital.synth'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.servital.synth"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0-android"
+
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+                  externalNativeBuild {
+                      cmake {
+                          cppFlags "-std=c++17 -O3 -ffast-math -DNDEBUG"
+                          arguments "-DANDROID_STL=c++_shared"
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+              buildFeatures {
+                  prefab true
+              }
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+              implementation 'com.google.oboe:oboe:1.9.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://android.com">
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <application
+                  android:allowBackup="true"
+                  android:label="SerVital"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(servital_android CXX C)
+
+          find_package(oboe REQUIRED CONFIG)
+
+          set(ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../")
+          add_subdirectory("${ROOT_DIR}/cpp" vital_engine_build)
+
+          add_library(servital_jni SHARED jni_bridge.cpp)
+
+          target_include_directories(servital_jni PRIVATE
+              "${ROOT_DIR}/vial/src/common"
+              "${ROOT_DIR}/vial/src/synthesis/framework"
+              "${ROOT_DIR}/vial/src/synthesis/effects_engine"
+              "${ROOT_DIR}/vial/src/synthesis/lookups"
+              "${ROOT_DIR}/vial/src/synthesis/modules"
+              "${ROOT_DIR}/vial/src/synthesis/producers"
+              "${ROOT_DIR}/vial/src/synthesis/filters"
+              "${ROOT_DIR}/vial/src/synthesis/modulators"
+              "${ROOT_DIR}/vial/src/synthesis/effects"
+              "${ROOT_DIR}/JuceStub"
+          )
+
+          target_link_libraries(servital_jni
+              VitalEngine
+              oboe::oboe
+              android
+              log
+          )
+          EOF                          recButton.text = "● REC AUDIO (.WAV PARA BANDLAB)"
+                          recButton.setBackgroundColor(Color.parseColor("#DC2626"))
+                          if (ok) {
+                              exportToDownloads(tempWav)
+                          }
+                      }
+                  }
+                  root.addView(recButton)
+
+                  val scroll = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                      )
+                  }
+                  val controlsContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, 24, 0, 24)
+                  }
+
+                  addSlider(controlsContainer, "OSC 1 -> FM <- OSC 2 (Calibrado 57%)", 57, 100) { pct ->
+                      val norm = pct / 100f
+                      val curved = norm.pow(1.5f)
+                      nativeSetParam("osc_1_distortion_type", 2f)
+                      nativeSetParam("osc_1_distortion_amount", curved)
+                  }
+
+                  addSlider(controlsContainer, "OSC 1 Level", 80, 100) { pct ->
+                      nativeSetParam("osc_1_on", 1f)
+                      nativeSetParam("osc_1_level", pct / 100f)
+                  }
+
+                  addSlider(controlsContainer, "OSC 2 Level (0% = Modulador puro)", 0, 100) { pct ->
+                      nativeSetParam("osc_2_on", 1f)
+                      nativeSetParam("osc_2_level", pct / 100f)
+                  }
+
+                  addSlider(controlsContainer, "OSC 2 Transpose (+12 st)", 60, 96) { valRaw ->
+                      val st = valRaw - 48f
+                      nativeSetParam("osc_2_transpose", st)
+                  }
+
+                  addSlider(controlsContainer, "Filter 1 Cutoff", 75, 100) { pct ->
+                      nativeSetParam("filter_1_on", 1f)
+                      nativeSetParam("filter_1_cutoff", 20f + (pct / 100f) * 116f)
+                  }
+
+                  addSlider(controlsContainer, "Filter 1 Resonance", 20, 100) { pct ->
+                      nativeSetParam("filter_1_resonance", pct / 100f)
+                  }
+
+                  addSlider(controlsContainer, "Env 1 Decay (ms)", 30, 100) { pct ->
+                      nativeSetParam("env_1_decay", 0.05f + (pct / 100f) * 2.0f)
+                  }
+
+                  scroll.addView(controlsContainer)
+                  root.addView(scroll)
+
+                  val keyboardRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 220
+                      )
+                  }
+                  val notes = listOf(
+                      36 to "C2", 38 to "D2", 40 to "E2", 41 to "F2",
+                      43 to "G2", 45 to "A2", 47 to "B2", 48 to "C3"
+                  )
+                  for ((midiNote, label) in notes) {
+                      val key = Button(this).apply {
+                          text = label
+                          setTextColor(Color.BLACK)
+                          setBackgroundColor(Color.WHITE)
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                              setMargins(4, 0, 4, 0)
+                          }
+                          setOnTouchListener { _, event ->
+                              when (event.action) {
+                                  MotionEvent.ACTION_DOWN -> {
+                                      setBackgroundColor(Color.parseColor("#38BDF8"))
+                                      nativeNoteOn(midiNote, 1.0f)
+                                  }
+                                  MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                      setBackgroundColor(Color.WHITE)
+                                      nativeNoteOff(midiNote)
+                                  }
+                              }
+                              true
+                          }
+                      }
+                      keyboardRow.addView(key)
+                  }
+                  root.addView(keyboardRow)
+                  setContentView(root)
+              }
+
+              private fun addSlider(parent: LinearLayout, labelText: String, initial: Int, max: Int, onChange: (Int) -> Unit) {
+                  val label = TextView(this).apply {
+                      text = "$labelText: $initial"
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      setPadding(0, 16, 0, 4)
+                  }
+                  val seek = SeekBar(this).apply {
+                      this.max = max
+                      this.progress = initial
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                              label.text = "$labelText: $progress"
+                              onChange(progress)
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  parent.addView(label)
+                  parent.addView(seek)
+                  onChange(initial)
+              }
+
+              private fun copyBundledWavetables() {
+                  val outDir = File(filesDir, "Wavetables")
+                  if (!outDir.exists()) outDir.mkdirs()
+                  val files = assets.list("Wavetables") ?: return
+                  for (name in files) {
+                      val dest = File(outDir, name)
+                      if (!dest.exists()) {
+                          assets.open("Wavetables/$name").use { input ->
+                              dest.outputStream().use { output -> input.copyTo(output) }
+                          }
+                      }
+                  }
+              }
+
+              private fun exportToDownloads(sourceFile: File) {
+                  val fileName = sourceFile.name
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                          put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+                          put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                      }
+                      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                      if (uri != null) {
+                          contentResolver.openOutputStream(uri)?.use { out ->
+                              sourceFile.inputStream().use { it.copyTo(out) }
+                          }
+                          Toast.makeText(this, "Guardado en Descargas: $fileName", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  nativeStartAudio()
+              }
+
+              override fun onPause() {
+                  nativeStopAudio()
+                  super.onPause()
+              }
+          }
+          EOF
+
+      - name: Build SerVital Android APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Vital-Synth-Mod-IPA
-          path: Vital-Synth-Mod.ipa
+          name: SerVital-Android-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
