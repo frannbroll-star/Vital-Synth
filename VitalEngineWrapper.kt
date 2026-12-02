@@ -11,25 +11,33 @@ class VitalEngineWrapper {
         }
     }
 
+    @Volatile
     private var nativeHandle: Long = 0L
 
     fun start(context: Context) {
         if (nativeHandle != 0L) return
-        val wtDir = File(context.filesDir, "Wavetables").apply { mkdirs() }
-        val presetsDir = File(context.filesDir, "Presets").apply { mkdirs() }
-        copyAssetsIfNeeded(context, "Wavetables", wtDir)
+        Thread(null, {
+            try {
+                val wtDir = File(context.filesDir, "Wavetables").apply { mkdirs() }
+                val presetsDir = File(context.filesDir, "Presets").apply { mkdirs() }
+                copyAssetsIfNeeded(context, "Wavetables", wtDir)
 
-        nativeHandle = nativeCreate()
-        nativeConfigureAssets(nativeHandle, wtDir.absolutePath, presetsDir.absolutePath)
-        nativeStart(nativeHandle)
-        nativeLoadFactoryPreset(nativeHandle, 0)
+                val h = nativeCreate()
+                nativeConfigureAssets(h, wtDir.absolutePath, presetsDir.absolutePath)
+                nativeStart(h)
+                nativeHandle = h
+            } catch (e: Throwable) {
+                e.printStackTrace()
+            }
+        }, "VitalAudioEngine", 8 * 1024 * 1024).start()
     }
 
     fun stop() {
-        if (nativeHandle != 0L) {
-            nativeStop(nativeHandle)
-            nativeDestroy(nativeHandle)
-            nativeHandle = 0L
+        val h = nativeHandle
+        nativeHandle = 0L
+        if (h != 0L) {
+            nativeStop(h)
+            nativeDestroy(h)
         }
     }
 
