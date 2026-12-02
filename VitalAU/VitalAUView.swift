@@ -658,27 +658,19 @@ final class VitalAUViewModel: ObservableObject {
         for n in 0..<3 { refreshDisplayFrames(oscillatorIndex: n) }
     }
 
-    // MARK: Serum FM curve
-
-    /// Distortion types 7, 8 and 9 are the FM modes.
     static let fmDistortionTypes: Set<Int> = [7, 8, 9]
-    static let serumFMScale: Float = 0.62
-    /// Extra travel of matrix modulation into an AMT in FM mode (knob position is unaffected).
     static let serumFMModGain: Float = 1.0
 
-    /// Serum curve: sign(u) * 0.62 * |u|^2.1 (u = 0.57 → first Bessel null, ~2.39 rad).
     static func serumFMCurve(_ u: Float) -> Float {
-        let sign: Float = u > 0 ? 1 : (u < 0 ? -1 : 0)
-        let clamped = min(1, abs(u))
-        return sign * serumFMScale * powf(clamped, 2.1)
+        let clamped = min(max(u, 0), 1)
+        return powf(clamped, 0.8)
     }
 
-    /// Exact inverse of the curve, used to place knobs and sliders from engine values.
-    static func serumFMInverse(_ e: Float) -> Float {
-        let sign: Float = e > 0 ? 1 : (e < 0 ? -1 : 0)
-        let clamped = min(abs(e), serumFMScale)
-        return sign * powf(clamped / serumFMScale, 1.0 / 2.1)
+    static func serumFMInverse(_ y: Float) -> Float {
+        let clamped = min(max(y, 0), 1)
+        return powf(clamped, 1.25)
     }
+
 
     // MARK: Filter cutoff range (synced with VitalAUComponents.swift)
 
