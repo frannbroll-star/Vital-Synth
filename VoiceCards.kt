@@ -1,11 +1,14 @@
 package com.vitalsynth
 
+import android.content.Context
+import android.util.Base64
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -28,6 +32,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -56,6 +63,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -63,14 +71,33 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -92,7 +119,20 @@ import kotlin.math.sin
  *        - lfo_N_frequency        → log2(Hz) = -7 … 9
  *        - osc_N_transpose / sample_transpose → semitonos enteros
  *        - osc_N_pan / sample_pan / osc_N_tune → -1 … 1
+ *        - random_N_frequency     → log2(Hz) = -7 … 9   (igual que lfo_N_frequency)
  *    · Enteros (modelo, tipo, destino, nº de voces, sync…) viajan como Float entero.
+ *
+ *  INTEGRACIÓN CON WavetableEditorDialog.kt:
+ *    · OSC n abre WavetableEditorDialog(oscillatorIndex = n-1, onDismiss = …) con EDIT.
+ *    · [WavetableCache] (definido aquí) lo invalida el diálogo tras cada commit al motor;
+ *      la onda del OSC se redibuja leyendo VitalNativeExt.fetchTable(osc).
+ *    · SMP: VitalNativeExt.loadNoise(type) → 0 WHITE · 1 PINK · 2 BROWN.
+ *
+ *  ANILLO DE MODULACIÓN (VitalKnob):
+ *    · Lee SynthState.modsByDest, que se sincroniza con engine.listModulationsJSON()
+ *      (ver SynthEngine.listModulationsJSON() más abajo) y con lo hecho desde la UI.
+ *    · Arrastrar la corona del knob (o tocarla) ajusta el monto; tocar la insignia (E1, L2…)
+ *      abre el panel de monto con −/+, deslizador, origen y REMOVE.
  * ═════════════════════════════════════════════════════════════════════ */
 
 // ───────────────────────── Theme (VitalColors) ─────────────────────────
@@ -119,6 +159,96 @@ object VC {
 
 // ───────────────────────── State ─────────────────────────
 
+// ───────────────────────── Modulaciones (anillo del knob) ─────────────────────────
+
+/** Una conexión de modulación tal como la muestra el anillo del knob. [amount] está en escala UI (ver [uiModAmount]). */
+data class ModConn(
+    val source: String,
+    val destination: String,
+    val amount: Float,
+    val bipolar: Boolean = false,
+    val bypass: Boolean = false,
+)
+
+/** El knob del filtro abarca 15.51318…136 (120.49 notas); el motor normaliza el monto sobre 8…136 (128). */
+private const val CUTOFF_MOD_SCALE = (136.0f - 15.51318f) / 128f
+
+private fun isFilterCutoff(destination: String) =
+    destination == "filter_1_cutoff" || destination == "filter_2_cutoff"
+
+/** Monto en pantalla (-1…1) → monto que recibe el motor. */
+internal fun engineModAmount(ui: Float, destination: String): Float {
+    val v = ui.coerceIn(-1f, 1f)
+    return if (isFilterCutoff(destination)) (v * CUTOFF_MOD_SCALE).coerceIn(-1f, 1f) else v
+}
+
+/** Inversa de [engineModAmount]. */
+internal fun uiModAmount(engineValue: Float, destination: String): Float {
+    if (engineValue == 0f) return 0f
+    return if (isFilterCutoff(destination)) (engineValue / CUTOFF_MOD_SCALE).coerceIn(-1f, 1f)
+    else engineValue.coerceIn(-1f, 1f)
+}
+
+/** env_1 → E1 · lfo_2 → L2 · random_3 → R3 · macro_control_4 → M4 (AUModSourceDrag.shortName). */
+fun modShortName(source: String): String {
+    val number = source.substringAfterLast('_', "")
+    return when {
+        source.startsWith("env_") -> "E$number"
+        source.startsWith("lfo_") -> "L$number"
+        source.startsWith("random_") -> "R$number"
+        source.startsWith("macro_control_") -> "M$number"
+        source == "mod_wheel" -> "MW"
+        else -> source.take(3).uppercase()
+    }
+}
+
+/** AUModSourceDrag.longName. */
+fun modLongName(source: String): String =
+    source.replace("macro_control", "macro").replace("random", "rnd").replace('_', ' ').uppercase()
+
+private fun modPercent(amount: Float): String {
+    val p = (amount * 100f).roundToInt()
+    return if (p > 0) "+$p %" else "$p %"
+}
+
+private object NoWrapper
+private val wrapperCache = java.util.WeakHashMap<SynthEngine, Any>()
+
+/** WrapperSynthEngine guarda el VitalEngineWrapper en un campo privado: se lo localiza por tipo. */
+private fun wrapperOf(engine: SynthEngine): VitalEngineWrapper? = synchronized(wrapperCache) {
+    val cached = wrapperCache[engine]
+    if (cached != null) return@synchronized cached as? VitalEngineWrapper
+    val found: VitalEngineWrapper? = try {
+        var c: Class<*>? = engine.javaClass
+        var res: VitalEngineWrapper? = null
+        while (c != null && res == null) {
+            for (f in c.declaredFields) {
+                if (VitalEngineWrapper::class.java.isAssignableFrom(f.type)) {
+                    f.isAccessible = true
+                    res = f.get(engine) as? VitalEngineWrapper
+                    if (res != null) break
+                }
+            }
+            c = c.superclass
+        }
+        res
+    } catch (_: Throwable) {
+        null
+    }
+    wrapperCache[engine] = found ?: NoWrapper
+    found
+}
+
+/** engine.listModulationsJSON(): array de {source, destination, amount, bipolar, stereo, bypass, power, index}. */
+fun SynthEngine.listModulationsJSON(): String = modulationsJsonOrNull() ?: "[]"
+
+/** null = este motor no puede listar modulaciones (p. ej. NoopSynthEngine). */
+internal fun SynthEngine.modulationsJsonOrNull(): String? = try {
+    wrapperOf(this)?.listModulationsJSON()
+} catch (_: Throwable) {
+    null
+}
+
 val LocalSynth = staticCompositionLocalOf<SynthState> { error("SynthState not provided") }
 
 class SynthState(val engine: SynthEngine) {
@@ -136,6 +266,23 @@ class SynthState(val engine: SynthEngine) {
 
     /** Nombre del wavetable cargado por oscilador (vacío = forma básica). */
     val wavetableNames = mutableStateListOf("", "", "")
+
+    /** Origen actual del sampler (WHITE / PINK / BROWN o vacío). */
+    var sampleName by mutableStateOf("")
+
+    /** true si el último intento de cargar ruido falló (motor sin JNI de ruido / sin arrancar). */
+    var noiseFailed by mutableStateOf(false)
+
+    /** Conexiones de modulación por destino (para el anillo de cada knob). */
+    var modsByDest by mutableStateOf<Map<String, List<ModConn>>>(emptyMap())
+        private set
+
+    /** Filas creadas/tocadas desde la UI: se conservan aunque el monto llegue a 0 (el motor las desconecta). */
+    private val pinnedMods = HashSet<String>()
+
+    /** true mientras se arrastra un monto: el sondeo del motor no pisa lo que se ve en pantalla. */
+    var modEditing = false
+        private set
 
     /** La Activity lo asigna; abre el selector de archivos para el OSC (0..2). */
     var requestWavetable: ((Int) -> Unit)? = null
@@ -173,10 +320,85 @@ class SynthState(val engine: SynthEngine) {
         armedSource = null
     }
 
+    private fun modKey(source: String, destination: String) = "$source>$destination"
+
+    fun modsTo(destination: String): List<ModConn> = modsByDest[destination] ?: emptyList()
+
+    fun beginModEdit() {
+        modEditing = true
+    }
+
+    fun endModEdit() {
+        modEditing = false
+    }
+
+    /** Botón LINK + tocar knob: conecta con monto inicial 0.5 (igual que assignModulation en iOS). */
     fun assignMod(destination: String) {
         val src = armedSource ?: return
-        engine.connectModulation(src, destination)
         armedSource = null
+        val existing = modsTo(destination).firstOrNull { it.source == src }
+        if (existing != null && existing.amount != 0f) return
+        setModAmount(src, destination, 0.5f)
+    }
+
+    /** Monto en escala UI (-1…1). 0 desconecta en el motor pero deja la fila para poder volver a subirlo. */
+    fun setModAmount(source: String, destination: String, ui: Float) {
+        val amount = ui.coerceIn(-1f, 1f)
+        pinnedMods.add(modKey(source, destination))
+        val list = modsTo(destination)
+        val old = list.firstOrNull { it.source == source }
+        val row = (old ?: ModConn(source, destination, amount)).copy(amount = amount)
+        val newList = if (old == null) list + row else list.map { if (it.source == source) row else it }
+        modsByDest = modsByDest + (destination to newList)
+        engine.setModulation(source, destination, engineModAmount(amount, destination))
+    }
+
+    fun removeMod(source: String, destination: String) {
+        pinnedMods.remove(modKey(source, destination))
+        val newList = modsTo(destination).filterNot { it.source == source }
+        modsByDest = if (newList.isEmpty()) modsByDest - destination else modsByDest + (destination to newList)
+        engine.setModulation(source, destination, 0f)
+    }
+
+    /** JSON crudo del motor (null si no se puede leer). Llamar fuera del hilo principal. */
+    fun readEngineModulations(): String? = engine.modulationsJsonOrNull()
+
+    /** Sincroniza modsByDest con engine.listModulationsJSON() (misma lógica que refreshModulations de iOS). */
+    fun applyEngineModulations(json: String) {
+        val arr = try {
+            JSONArray(json)
+        } catch (_: Throwable) {
+            return
+        }
+        val current = modsByDest.values.flatten()
+        val rows = ArrayList<ModConn>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val src = o.optString("source", "")
+            val dst = o.optString("destination", "")
+            if (src.isEmpty() || dst.isEmpty()) continue
+            val engineAmount = o.optDouble("amount", 0.0).toFloat()
+            // Si el valor en pantalla produce lo que el motor informa, se conserva (evita saltos por redondeos).
+            val kept = current.firstOrNull {
+                it.source == src && it.destination == dst &&
+                    abs(engineModAmount(it.amount, dst) - engineAmount) < 0.00001f
+            }?.amount
+            rows += ModConn(
+                src, dst, kept ?: uiModAmount(engineAmount, dst),
+                bipolar = o.optBoolean("bipolar", false),
+                bypass = o.optBoolean("bypass", false),
+            )
+        }
+        val result = rows.filter {
+            it.amount != 0f || it.bypass || modKey(it.source, it.destination) in pinnedMods
+        }.toMutableList()
+        for (old in current) {
+            if (old.amount == 0f && modKey(old.source, old.destination) in pinnedMods &&
+                result.none { it.source == old.source && it.destination == old.destination }
+            ) result += old
+        }
+        val grouped = result.groupBy { it.destination }
+        if (grouped != modsByDest) modsByDest = grouped
     }
 
     fun toggleRecording() {
@@ -192,6 +414,10 @@ class SynthState(val engine: SynthEngine) {
         armedSource = null
         engine.resetToInit()
         patchName = "Init"
+        pinnedMods.clear()
+        modsByDest = emptyMap()
+        sampleName = ""
+        noiseFailed = false
     }
 }
 
@@ -428,51 +654,155 @@ fun VitalKnob(
     val text = valueText ?: knobText(value, minValue, maxValue, unit)
     val v = value.coerceIn(0f, 1f)
 
+    // Anillo de modulación: conexiones hacia este destino (solo recompone si cambian las suyas).
+    val conns by remember(modDestination) {
+        derivedStateOf { modDestination?.let { synth.modsTo(it) } ?: emptyList() }
+    }
+    var selectedSource by remember(modDestination) { mutableStateOf<String?>(null) }
+    val active = conns.firstOrNull { it.source == selectedSource }
+        ?: conns.firstOrNull { it.amount != 0f }
+        ?: conns.firstOrNull()
+    val latestActive by rememberUpdatedState(active)
+    var showAmount by remember { mutableStateOf(false) }
+
     Column(
         modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Canvas(
-            Modifier
-                .size(size)
-                .pointerInput(Unit) {
-                    detectTapGestures(onTap = {
-                        val d = latestDest
-                        if (d != null && synth.armedSource != null) synth.assignMod(d)
-                    })
+        Box(Modifier.size(size)) {
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { pos ->
+                            val d = latestDest
+                            val a = latestActive
+                            if (d != null && synth.armedSource != null) {
+                                synth.assignMod(d)
+                            } else if (d != null && a != null) {
+                                // Tocar la corona mueve el extremo del rango a esa posición (iOS).
+                                val cx = this.size.width / 2f
+                                val cy = this.size.height / 2f
+                                if (hypot(pos.x - cx, pos.y - cy) >= 0.62f * cx) {
+                                    val degrees = atan2(pos.x - cx, -(pos.y - cy)) * 180f / PI.toFloat()
+                                    val position = ((degrees + 135f) / 270f).coerceIn(0f, 1f)
+                                    val offset = position - latestValue.coerceIn(0f, 1f)
+                                    val amount = if (a.bipolar) abs(offset) * 2f * (if (a.amount < 0f) -1f else 1f) else offset
+                                    selectedSource = a.source
+                                    synth.setModAmount(a.source, d, amount)
+                                }
+                            }
+                        })
+                    }
+                    .pointerInput(Unit) {
+                        var acc = 0f
+                        var ringMode = false
+                        var ringSource = ""
+                        var ringStart = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { pos ->
+                                val a = latestActive
+                                val cx = this.size.width / 2f
+                                val cy = this.size.height / 2f
+                                // Corona exterior = monto de modulación; centro = valor del knob.
+                                ringMode = a != null && latestDest != null &&
+                                    hypot(pos.x - cx, pos.y - cy) >= 0.62f * cx
+                                if (ringMode && a != null) {
+                                    ringSource = a.source
+                                    ringStart = a.amount
+                                    acc = 0f
+                                    selectedSource = a.source
+                                    synth.beginModEdit()
+                                } else {
+                                    acc = latestValue
+                                }
+                            },
+                            onDragEnd = {
+                                if (ringMode) synth.endModEdit()
+                                ringMode = false
+                            },
+                            onDragCancel = {
+                                if (ringMode) synth.endModEdit()
+                                ringMode = false
+                            },
+                            onVerticalDrag = { change, dy ->
+                                change.consume()
+                                if (ringMode) {
+                                    val d = latestDest
+                                    if (d != null) {
+                                        acc += -dy / (200f * density)
+                                        synth.setModAmount(ringSource, d, ringStart + acc)
+                                    }
+                                } else {
+                                    acc = (acc - dy / (200f * density)).coerceIn(0f, 1f)
+                                    latestChange(acc)
+                                }
+                            },
+                        )
+                    }
+            ) {
+                val sw = 3.dp.toPx()
+                val w = this.size.width
+                val arcTopLeft = Offset(sw / 2f, sw / 2f)
+                val arcSize = Size(w - sw, w - sw)
+                drawArc(VC.rotaryBorder, 135f, 270f, false, arcTopLeft, arcSize, style = Stroke(sw, cap = StrokeCap.Round))
+                if (v > 0f) {
+                    drawArc(color, 135f, 270f * v, false, arcTopLeft, arcSize, style = Stroke(sw, cap = StrokeCap.Round))
                 }
-                .pointerInput(Unit) {
-                    var acc = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { acc = latestValue },
-                        onVerticalDrag = { change, dy ->
-                            change.consume()
-                            acc = (acc - dy / (200f * density)).coerceIn(0f, 1f)
-                            latestChange(acc)
-                        },
+                val bodyR = w / 2f - 5.dp.toPx()
+                drawCircle(VC.rotaryBody, bodyR)
+                drawCircle(VC.rotaryBorder, bodyR, style = Stroke(1.dp.toPx()))
+                val ang = ((v * 270f - 135f) * PI.toFloat() / 180f)
+                val rr = w / 2f - 9.dp.toPx()
+                drawCircle(
+                    Color.White,
+                    1.5.dp.toPx(),
+                    Offset(center.x + rr * sin(ang), center.y - rr * cos(ang)),
+                )
+                if (armed) drawCircle(VC.modRing, w / 2f - 1.dp.toPx(), style = Stroke(2.dp.toPx()))
+
+                // Anillo verde de modulación activa (ModRingLayer de iOS).
+                val a = active
+                if (a != null) {
+                    val ringR = w / 2f + 2.5.dp.toPx()
+                    val rs = 2.5.dp.toPx()
+                    val tl = Offset(center.x - ringR, center.y - ringR)
+                    val sz = Size(ringR * 2f, ringR * 2f)
+                    val fade = if (a.bypass) 0.35f else 1f
+                    drawArc(VC.modRing.copy(alpha = 0.22f * fade), 135f, 270f, false, tl, sz, style = Stroke(rs, cap = StrokeCap.Round))
+                    val end = if (a.bipolar) v + a.amount / 2f else v + a.amount
+                    val start = if (a.bipolar) v - a.amount / 2f else v
+                    val low = min(start, end).coerceIn(0f, 1f)
+                    val high = max(start, end).coerceIn(0f, 1f)
+                    if (high > low) {
+                        drawArc(VC.modRing.copy(alpha = fade), 135f + 270f * low, 270f * (high - low), false, tl, sz, style = Stroke(rs, cap = StrokeCap.Round))
+                    }
+                    val endAng = (end.coerceIn(0f, 1f) * 270f - 135f) * PI.toFloat() / 180f
+                    drawCircle(
+                        VC.modRing.copy(alpha = fade), 2.25.dp.toPx(),
+                        Offset(center.x + ringR * sin(endAng), center.y - ringR * cos(endAng)),
                     )
                 }
-        ) {
-            val sw = 3.dp.toPx()
-            val w = this.size.width
-            val arcTopLeft = Offset(sw / 2f, sw / 2f)
-            val arcSize = androidx.compose.ui.geometry.Size(w - sw, w - sw)
-            drawArc(VC.rotaryBorder, 135f, 270f, false, arcTopLeft, arcSize, style = Stroke(sw, cap = StrokeCap.Round))
-            if (v > 0f) {
-                drawArc(color, 135f, 270f * v, false, arcTopLeft, arcSize, style = Stroke(sw, cap = StrokeCap.Round))
             }
-            val bodyR = w / 2f - 5.dp.toPx()
-            drawCircle(VC.rotaryBody, bodyR)
-            drawCircle(VC.rotaryBorder, bodyR, style = Stroke(1.dp.toPx()))
-            val ang = ((v * 270f - 135f) * PI.toFloat() / 180f)
-            val rr = w / 2f - 9.dp.toPx()
-            drawCircle(
-                Color.White,
-                1.5.dp.toPx(),
-                Offset(center.x + rr * sin(ang), center.y - rr * cos(ang)),
-            )
-            if (armed) drawCircle(VC.modRing, w / 2f - 1.dp.toPx(), style = Stroke(2.dp.toPx()))
+
+            if (active != null) {
+                KnobModBadge(
+                    text = modShortName(active.source) + if (conns.size > 1) "+${conns.size - 1}" else "",
+                    bypass = active.bypass,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                ) { showAmount = true }
+                if (showAmount && modDestination != null) {
+                    ModAmountPopup(
+                        destination = modDestination,
+                        conns = conns,
+                        active = active,
+                        onSelect = { selectedSource = it },
+                        onRemoved = { showAmount = false; selectedSource = null },
+                        onDismiss = { showAmount = false },
+                    )
+                }
+            }
         }
         if (showsValue && compactValue && label.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -483,6 +813,169 @@ fun VitalKnob(
             if (label.isNotEmpty()) KnobLabel(label)
             if (showsValue) KnobValue(text)
         }
+    }
+}
+
+/** Insignia verde (E1, L2, R3…): al tocarla se abre el panel de monto. */
+@Composable
+private fun KnobModBadge(text: String, bypass: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Txt(
+        text = text,
+        size = 6.5f,
+        color = Color.Black,
+        weight = FontWeight.Black,
+        mono = true,
+        modifier = modifier
+            .clip(RoundedCornerShape(2.dp))
+            .background(VC.modRing.copy(alpha = if (bypass) 0.5f else 1f))
+            .tap(onClick)
+            .padding(horizontal = 2.5.dp, vertical = 1.5.dp),
+    )
+}
+
+/** Coloca el popup bajo el ancla; si no cabe, lo sube. Siempre dentro de la ventana. */
+private class BelowAnchorProvider(private val gapPx: Int) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val x = (anchorBounds.left + anchorBounds.width / 2 - popupContentSize.width / 2)
+            .coerceIn(0, max(0, windowSize.width - popupContentSize.width))
+        var y = anchorBounds.bottom + gapPx
+        if (y + popupContentSize.height > windowSize.height) y = anchorBounds.top - gapPx - popupContentSize.height
+        return IntOffset(x, y.coerceAtLeast(0))
+    }
+}
+
+/** Controles del monto: origen, −/+, deslizador -100…+100 %, a cero y quitar. */
+@Composable
+private fun ModAmountPopup(
+    destination: String,
+    conns: List<ModConn>,
+    active: ModConn,
+    onSelect: (String) -> Unit,
+    onRemoved: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val s = LocalSynth.current
+    val gap = with(LocalDensity.current) { 4.dp.roundToPx() }
+    val shape = RoundedCornerShape(5.dp)
+    Popup(
+        popupPositionProvider = remember(gap) { BelowAnchorProvider(gap) },
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier
+                .width(204.dp)
+                .clip(shape)
+                .background(VC.headerBg)
+                .border(1.dp, VC.panelEdge, shape)
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Txt(
+                    destination.uppercase().replace('_', ' '), 8f, VC.labelText,
+                    letterSpacing = 0.6f, modifier = Modifier.weight(1f),
+                )
+                Txt("✕", 10f, VC.labelText, modifier = Modifier.tap(onDismiss).padding(horizontal = 4.dp))
+            }
+            if (conns.size > 1) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    conns.forEach { c ->
+                        Chip(
+                            "${modShortName(c.source)} ${modPercent(c.amount)}", c.source == active.source, VC.modRing,
+                            size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black,
+                        ) { onSelect(c.source) }
+                    }
+                }
+            }
+            Txt("MOD AMOUNT · " + modLongName(active.source), 8f, VC.modRing, letterSpacing = 0.4f)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SmallButton("−5", Modifier.size(30.dp, 24.dp)) {
+                    s.setModAmount(active.source, destination, active.amount - 0.05f)
+                }
+                Txt(
+                    modPercent(active.amount), 13f, VC.modRing, mono = true,
+                    align = TextAlign.Center, modifier = Modifier.weight(1f),
+                )
+                SmallButton("+5", Modifier.size(30.dp, 24.dp)) {
+                    s.setModAmount(active.source, destination, active.amount + 0.05f)
+                }
+            }
+            ModAmountSlider(active.amount) { s.setModAmount(active.source, destination, it) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                SmallButton("0 %", Modifier.weight(1f).height(24.dp)) {
+                    s.setModAmount(active.source, destination, 0f)
+                }
+                Txt(
+                    "REMOVE", 8f, VC.rec, mono = true, align = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(VC.bodyHeading)
+                        .tap {
+                            s.removeMod(active.source, destination)
+                            onRemoved()
+                        }
+                        .padding(vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModAmountSlider(amount: Float, onChange: (Float) -> Unit) {
+    val s = LocalSynth.current
+    val latestChange by rememberUpdatedState(onChange)
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .pointerInput(Unit) {
+                detectTapGestures { pos ->
+                    val a = ((pos.x / this.size.width) * 2f - 1f).coerceIn(-1f, 1f)
+                    latestChange((a * 100f).roundToInt() / 100f)
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { s.beginModEdit() },
+                    onDragEnd = { s.endModEdit() },
+                    onDragCancel = { s.endModEdit() },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val a = ((change.position.x / this.size.width) * 2f - 1f).coerceIn(-1f, 1f)
+                        latestChange((a * 100f).roundToInt() / 100f)
+                    },
+                )
+            }
+    ) {
+        val w = this.size.width
+        val h = this.size.height
+        val cy = h / 2f
+        val th = 4.dp.toPx()
+        val pad = 8.dp.toPx()
+        val x0 = pad
+        val x1 = w - pad
+        val xc = (x0 + x1) / 2f
+        val xv = xc + amount.coerceIn(-1f, 1f) * (x1 - x0) / 2f
+        drawRoundRect(VC.widgetBg, Offset(x0, cy - th / 2f), Size(x1 - x0, th), CornerRadius(th / 2f))
+        drawRoundRect(
+            VC.modRing.copy(alpha = 0.85f),
+            Offset(min(xc, xv), cy - th / 2f), Size(abs(xv - xc), th), CornerRadius(th / 2f),
+        )
+        drawLine(Color.White.copy(alpha = 0.25f), Offset(xc, cy - 7.dp.toPx()), Offset(xc, cy + 7.dp.toPx()), 1.dp.toPx())
+        drawCircle(VC.modRing, 6.dp.toPx(), Offset(xv, cy))
+        drawCircle(Color.Black.copy(alpha = 0.35f), 6.dp.toPx(), Offset(xv, cy), style = Stroke(1.dp.toPx()))
     }
 }
 
@@ -535,6 +1028,269 @@ fun WavetableView(waveShape: Int, color: Color, modifier: Modifier = Modifier) {
             pts.add(Offset(t * w, y))
         }
         drawCurve(pts, color, 0.18f, h, mainW = 1.5f, glowAlpha = 0.2f, mainAlpha = 0.9f)
+    }
+}
+
+// ───────────────────────── WavetableCache + onda dinámica ─────────────────────────
+
+/**
+ * Cache de miniaturas (hasta 8 cortes de 256 puntos) de la tabla que tiene cada oscilador en el motor.
+ * Lo invalida WavetableEditorDialog tras cada commit (WavetableCache.invalidate(osc), osc = 0…2);
+ * las vistas de OSC observan [version] y vuelven a leer VitalNativeExt.fetchTable(osc).
+ */
+object WavetableCache {
+    private const val MAX_SLICES = 8
+    private val versions = mutableStateListOf(0, 0, 0)
+    private val slices = mutableStateMapOf<Int, List<FloatArray>>()
+
+    fun version(osc: Int): Int = if (osc in 0..2) versions[osc] else 0
+
+    fun slices(osc: Int): List<FloatArray> = slices[osc] ?: emptyList()
+
+    fun invalidate(osc: Int) {
+        if (osc !in 0..2) return
+        versions[osc] = versions[osc] + 1
+    }
+
+    /** Lee la tabla del motor y rehace los cortes. false si el motor aún no tiene tabla. */
+    suspend fun load(osc: Int): Boolean {
+        if (osc !in 0..2) return false
+        val built = withContext(Dispatchers.Default) {
+            val flat = VitalNativeExt.fetchTable(osc) ?: return@withContext null
+            buildSlices(flat)
+        } ?: return false
+        slices[osc] = built
+        return true
+    }
+
+    private fun buildSlices(flat: FloatArray): List<FloatArray> {
+        val frames = max(1, min(WT_MAX_FRAMES, flat.size / WT_SIZE))
+        val count = min(MAX_SLICES, frames)
+        return List(count) { i ->
+            val frame = if (count == 1) 0 else i * (frames - 1) / (count - 1)
+            val base = frame * WT_SIZE
+            FloatArray(WT_DISPLAY) { j -> flat[base + j * (WT_SIZE - 1) / (WT_DISPLAY - 1)] }
+        }
+    }
+}
+
+/** Pila de cortes en perspectiva (Wavetable3DView de iOS). */
+@Composable
+fun Wavetable3DView(frames: List<FloatArray>, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.widget()) {
+        val n = frames.size
+        if (n == 0) return@Canvas
+        val w = this.size.width
+        val h = this.size.height
+        val depthY = if (n > 1) h * 0.28f / (n - 1) else 0f
+        val depthX = if (n > 1) w * 0.12f / (n - 1) else 0f
+        val drawW = w - depthX * (n - 1)
+        val amp = (h - depthY * (n - 1)) * 0.40f
+        val frontMY = if (n > 1) h * 0.70f else h * 0.5f
+        val cols = max(2, drawW.toInt())
+        for (fi in 0 until n) {
+            val slice = frames[fi]
+            val ns = slice.size
+            if (ns < 2) continue
+            val t = fi / max(n - 1, 1).toFloat()
+            val depth = (n - 1 - fi).toFloat()
+            val origX = depth * depthX
+            val midY = frontMY - depth * depthY
+            val opacity = 0.25f + 0.75f * t
+            val path = Path()
+            for (si in 0..cols) {
+                val pct = si / cols.toFloat()
+                val sIdx = min((pct * (ns - 1)).toInt(), ns - 1)
+                val px = origX + pct * drawW
+                val py = midY - slice[sIdx] * amp
+                if (si == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            drawPath(path, color.copy(alpha = opacity * 0.22f), style = Stroke(4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(
+                path, color.copy(alpha = opacity),
+                style = Stroke((if (fi == n - 1) 1.5f else 1.0f).dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+    }
+}
+
+/**
+ * Onda del oscilador leída del motor vía WavetableCache. Mientras no haya tabla
+ * (motor arrancando / JNI sin parche) cae a la forma básica [fallbackShape].
+ */
+@Composable
+fun DynamicWavetableView(
+    osc: Int,
+    fallbackShape: Int,
+    color: Color,
+    refreshKey: Any? = null,
+    modifier: Modifier = Modifier,
+) {
+    val version = WavetableCache.version(osc)
+    LaunchedEffect(osc, version, refreshKey) {
+        var tries = 0
+        while (!WavetableCache.load(osc) && tries < 20) {
+            tries++
+            delay(500)
+        }
+    }
+    val frames = WavetableCache.slices(osc)
+    if (frames.isEmpty()) WavetableView(fallbackShape, color, modifier) else Wavetable3DView(frames, color, modifier)
+}
+
+// ───────────────────────── Wavetables embebidas (.vitaltable) ─────────────────────────
+
+private class EmbeddedWt(val label: String, val file: String, val fallbackWaveform: Int?)
+
+/** Base shapes (SAW SIN TRI SQ) + estos archivos de assets/Wavetables. */
+private val embeddedWavetables = listOf(
+    EmbeddedWt("Basic Shapes", "Basic Shapes.vitaltable", 2),
+    EmbeddedWt("Analog Basic Shapes", "Analog_Basic_Shapes.vitaltable", null),
+)
+
+private class ParsedTable(val flat: FloatArray, val frames: Int)
+
+private fun resampleCycle(src: FloatArray, target: Int): FloatArray {
+    if (src.size == target) return src
+    val out = FloatArray(target)
+    val last = src.size - 1
+    for (i in 0 until target) {
+        val p = i.toFloat() * last / (target - 1)
+        val i0 = p.toInt().coerceIn(0, last)
+        val i1 = min(i0 + 1, last)
+        val f = p - i0
+        out[i] = src[i0] * (1f - f) + src[i1] * f
+    }
+    return out
+}
+
+/**
+ * Formato Vital: groups[].components[].keyframes[] = {position 0…255, wave_data = base64 de float32 LE × 2048}.
+ * Se interpolan linealmente los keyframes hasta la última posición (como hace Vital al cargar).
+ */
+private fun parseVitalTable(bytes: ByteArray): ParsedTable? {
+    try {
+        val root = JSONObject(String(bytes, Charsets.UTF_8))
+        val groups = root.optJSONArray("groups") ?: return null
+        val keys = ArrayList<Pair<Int, FloatArray>>()
+        loop@ for (g in 0 until groups.length()) {
+            val comps = groups.optJSONObject(g)?.optJSONArray("components") ?: continue
+            for (c in 0 until comps.length()) {
+                val kfs = comps.optJSONObject(c)?.optJSONArray("keyframes") ?: continue
+                for (i in 0 until kfs.length()) {
+                    val kf = kfs.optJSONObject(i) ?: continue
+                    val b64 = kf.optString("wave_data", "")
+                    if (b64.isEmpty()) continue
+                    val raw = Base64.decode(b64, Base64.DEFAULT)
+                    val n = raw.size / 4
+                    if (n < 2) continue
+                    val cycle = FloatArray(n)
+                    ByteBuffer.wrap(raw, 0, n * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(cycle)
+                    keys += kf.optDouble("position", 0.0).roundToInt() to resampleCycle(cycle, WT_SIZE)
+                }
+                if (keys.isNotEmpty()) break@loop
+            }
+        }
+        if (keys.isEmpty()) return null
+        keys.sortBy { it.first }
+        val total = if (keys.size == 1) 1 else (keys.last().first + 1).coerceIn(2, WT_MAX_FRAMES)
+        val flat = FloatArray(total * WT_SIZE)
+        for (f in 0 until total) {
+            val out = f * WT_SIZE
+            val first = keys.first()
+            val last = keys.last()
+            when {
+                f <= first.first -> System.arraycopy(first.second, 0, flat, out, WT_SIZE)
+                f >= last.first -> System.arraycopy(last.second, 0, flat, out, WT_SIZE)
+                else -> {
+                    var j = 0
+                    while (j < keys.size - 2 && keys[j + 1].first <= f) j++
+                    val (p0, a) = keys[j]
+                    val (p1, b) = keys[j + 1]
+                    val t = (f - p0).toFloat() / max(1, p1 - p0)
+                    for (x in 0 until WT_SIZE) flat[out + x] = a[x] * (1f - t) + b[x] * t
+                }
+            }
+        }
+        return ParsedTable(flat, total)
+    } catch (_: Throwable) {
+        return null
+    }
+}
+
+private object EmbeddedWavetables {
+    private val lock = Mutex()
+
+    private fun readBytes(ctx: Context, file: String): ByteArray? {
+        val names = listOf(file, file.replace(' ', '_')).distinct()
+        val dir = File(ctx.filesDir, "Wavetables")
+        for (nm in names) {
+            val f = File(dir, nm)
+            if (f.isFile) return try { f.readBytes() } catch (_: Throwable) { null }
+        }
+        for (nm in names) {
+            for (path in listOf("Wavetables/$nm", nm)) {
+                try {
+                    return ctx.assets.open(path).use { it.readBytes() }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return null
+    }
+
+    /** Parsea el archivo y empuja la tabla entera con VitalNativeExt.applyTable (misma vía que el editor). */
+    suspend fun load(ctx: Context, osc: Int, wt: EmbeddedWt): Boolean = withContext(Dispatchers.Default) {
+        val bytes = readBytes(ctx.applicationContext, wt.file) ?: return@withContext false
+        val table = parseVitalTable(bytes) ?: return@withContext false
+        lock.withLock { VitalNativeExt.applyTable(osc, table.flat, table.frames) }
+    }
+}
+
+@Composable
+private fun WtMenuHeader(text: String) {
+    Txt(text, 7f, VC.labelText, letterSpacing = 0.8f, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+}
+
+@Composable
+private fun WtMenuItem(label: String, hint: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(if (selected) VC.accent.copy(alpha = 0.16f) else Color.Transparent)
+            .tap(onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Txt(label, 9f, if (selected) VC.accent else VC.bodyText, FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        if (hint.isNotEmpty()) Txt(hint, 7f, VC.labelText, FontWeight.Normal)
+    }
+}
+
+@Composable
+private fun WavetableChoiceMenu(selected: Int, onChoose: (Int) -> Unit, onDismiss: () -> Unit) {
+    val gap = with(LocalDensity.current) { 4.dp.roundToPx() }
+    val shape = RoundedCornerShape(5.dp)
+    Popup(
+        popupPositionProvider = remember(gap) { BelowAnchorProvider(gap) },
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier
+                .width(220.dp)
+                .clip(shape)
+                .background(VC.headerBg)
+                .border(1.dp, VC.panelEdge, shape)
+                .padding(vertical = 4.dp)
+        ) {
+            WtMenuHeader("BASE SHAPES")
+            waveNames.forEachIndexed { i, name -> WtMenuItem(name, "", selected == i) { onChoose(i) } }
+            WtMenuHeader("EMBEDDED WAVETABLES")
+            embeddedWavetables.forEachIndexed { j, e ->
+                WtMenuItem(e.label, e.file, selected == j + waveNames.size) { onChoose(j + waveNames.size) }
+            }
+        }
     }
 }
 
@@ -709,6 +1465,7 @@ fun VitalVerticalTitle(
 
 private val waveNames = listOf("SAW", "SIN", "TRI", "SQ")
 private val destNames = listOf("F1", "F2", "F1+2", "FX", "OUT")
+private val noiseNames = listOf("WHITE", "PINK", "BROWN")
 private val spectralMorphNames = listOf(
     "NONE", "VOC", "FORM", "HARM", "INH", "SMEAR", "RAND", "LP", "HP", "DISP", "SHEP", "SKEW",
 )
@@ -776,6 +1533,47 @@ fun OscillatorSection(n: Int) {
     val semiText = if (semis > 0) "+$semis st" else "$semis st"
     val wtName = s.wavetableNames[n - 1]
     val hScroll = rememberScrollState()
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var editing by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf(false) }
+
+    // 0..3 = formas base · 4.. = .vitaltable embebidas · -1 = tabla importada con otro nombre
+    val selected = if (wtName.isEmpty()) {
+        min(waveform, waveNames.size - 1)
+    } else {
+        embeddedWavetables.indexOfFirst { it.label == wtName }.let { if (it >= 0) it + waveNames.size else -1 }
+    }
+    val shownName = (if (wtName.isEmpty()) waveNames[min(waveform, waveNames.size - 1)] else wtName) +
+        if (loadError) " (ERR)" else ""
+
+    fun choose(idx: Int) {
+        val i = idx.coerceIn(0, waveNames.size + embeddedWavetables.size - 1)
+        menuOpen = false
+        loadError = false
+        if (i < waveNames.size) {
+            s.wavetableNames[n - 1] = ""
+            s.setI(k("waveform"), i)
+            WavetableCache.invalidate(n - 1)
+        } else {
+            val wt = embeddedWavetables[i - waveNames.size]
+            scope.launch {
+                val ok = EmbeddedWavetables.load(ctx, n - 1, wt)
+                val fb = wt.fallbackWaveform
+                if (ok) {
+                    s.wavetableNames[n - 1] = wt.label
+                } else if (fb != null) {
+                    // Sin JNI de tabla completa: el motor carga "Basic Shapes" por el índice de forma.
+                    s.setI(k("waveform"), fb)
+                    s.wavetableNames[n - 1] = wt.label
+                } else {
+                    loadError = true
+                }
+                WavetableCache.invalidate(n - 1)
+            }
+        }
+    }
 
     fun setSemis(v: Int) {
         val c = v.coerceIn(-48, 48)
@@ -876,32 +1674,37 @@ fun OscillatorSection(n: Int) {
             }
             VDivider()
 
-            // 3 · Wavetable
+            // 3 · Wavetable: selector embebido + onda leída de WavetableCache + EDIT
             Column(Modifier.width(260.dp).fillMaxHeight()) {
                 Row(Modifier.fillMaxWidth().background(VC.bodyHeading), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(24.dp, 22.dp).tap { s.setI(k("waveform"), max(0, waveform - 1)) }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(24.dp, 22.dp).tap { choose(max(0, selected - 1)) }, contentAlignment = Alignment.Center) {
                         Chevron(0, VC.labelText, boxSize = 9.dp)
                     }
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        Txt(
-                            if (wtName.isEmpty()) waveNames[min(waveform, waveNames.size - 1)] else wtName,
-                            9f, VC.bodyText, FontWeight.SemiBold,
-                        )
+                    Box(
+                        Modifier.weight(1f).height(22.dp).tap { menuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Txt(shownName, 9f, if (loadError) VC.rec else VC.bodyText, FontWeight.SemiBold)
+                            Chevron(3, VC.labelText, boxSize = 7.dp)
+                        }
+                        if (menuOpen) {
+                            WavetableChoiceMenu(selected, onChoose = { choose(it) }, onDismiss = { menuOpen = false })
+                        }
                     }
-                    Box(Modifier.size(24.dp, 22.dp).tap { s.setI(k("waveform"), min(waveNames.size - 1, waveform + 1)) }, contentAlignment = Alignment.Center) {
-                        Chevron(1, VC.labelText, boxSize = 9.dp)
-                    }
-                    if (s.requestWavetable != null) {
-                        Txt(
-                            "LOAD", 8f, VC.accent,
-                            modifier = Modifier
-                                .padding(end = 4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(VC.widgetBg)
-                                .tap { s.requestWavetable?.invoke(n - 1) }
-                                .padding(horizontal = 6.dp, vertical = 3.dp),
-                        )
-                    }
+                    Box(
+                        Modifier.size(24.dp, 22.dp).tap { choose(min(waveNames.size + embeddedWavetables.size - 1, selected + 1)) },
+                        contentAlignment = Alignment.Center,
+                    ) { Chevron(1, VC.labelText, boxSize = 9.dp) }
+                    Txt(
+                        "EDIT", 8f, VC.accent,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(VC.widgetBg)
+                            .tap { editing = true }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
                 }
                 Row(
                     Modifier
@@ -910,15 +1713,27 @@ fun OscillatorSection(n: Int) {
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    WavetableView(
-                        waveform, if (isOn) VC.accent else VC.accentDim,
-                        Modifier.weight(1f).fillMaxHeight(),
+                    DynamicWavetableView(
+                        osc = n - 1,
+                        fallbackShape = waveform,
+                        color = if (isOn) VC.accent else VC.accentDim,
+                        refreshKey = wtName,
+                        modifier = Modifier.weight(1f).fillMaxHeight().alpha(if (isOn) 1f else 0.4f),
                     )
                     VitalKnob(
                         "WT POS", s.f(k("wave_frame"), 0f), { s.setF(k("wave_frame"), it) },
                         size = 26.dp, color = VC.modTeal, modDestination = k("wave_frame"),
                     )
                 }
+            }
+            if (editing) {
+                WavetableEditorDialog(
+                    oscillatorIndex = n - 1,
+                    onDismiss = {
+                        editing = false
+                        WavetableCache.invalidate(n - 1)
+                    },
+                )
             }
             VDivider()
 
@@ -1032,6 +1847,23 @@ fun SampleSection() {
     val trans = s.f("sample_transpose", 0f).roundToInt()
     val density = LocalDensity.current.density
     val transNow by rememberUpdatedState(trans)
+    val scope = rememberCoroutineScope()
+
+    /** type: 0 WHITE · 1 PINK · 2 BROWN → VitalNativeExt.loadNoise(type) devuelve el display (256 pts). */
+    fun loadNoise(type: Int, name: String) {
+        scope.launch {
+            val display = withContext(Dispatchers.Default) { VitalNativeExt.loadNoise(type) }
+            if (display != null) {
+                s.noiseFailed = false
+                s.sampleName = name
+                s.sampleDisplay = display
+                s.setB("sample_on", true)
+                s.setB("sample_loop", true)
+            } else {
+                s.noiseFailed = true
+            }
+        }
+    }
 
     Panel(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().height(92.dp)) {
@@ -1068,6 +1900,21 @@ fun SampleSection() {
                         .tap { s.setB("sample_loop", !loop) }
                         .padding(horizontal = 8.dp, vertical = 5.dp),
                 )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    KnobLabel("NOISE")
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        noiseNames.forEachIndexed { type, name ->
+                            Chip(
+                                name, s.sampleName == name, VC.accent,
+                                size = 7f, padH = 5.dp, padV = 4.dp, selectedText = Color.Black,
+                            ) { loadNoise(type, name) }
+                        }
+                    }
+                    if (s.noiseFailed) Txt("NOISE NOT AVAILABLE", 6.5f, VC.rec, FontWeight.Medium)
+                }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -1326,6 +2173,16 @@ fun WheelControl(
 @Composable
 fun MacrosColumn() {
     val s = LocalSynth.current
+
+    // Mantiene los anillos de modulación al día con engine.listModulationsJSON()
+    // (presets, MATRIX, otras pantallas…). No pisa un ajuste de monto en curso.
+    LaunchedEffect(s) {
+        while (true) {
+            val json = withContext(Dispatchers.Default) { s.readEngineModulations() }
+            if (json != null && !s.modEditing) s.applyEngineModulations(json)
+            delay(1200)
+        }
+    }
     Column(
         Modifier
             .width(64.dp)
@@ -1575,6 +2432,30 @@ private fun LfoPanel() {
     }
 }
 
+private fun syncedRateText(rate: Float, sync: Int, tempo: Int): String = when {
+    sync == 0 -> lfoHzText(rate)
+    sync == 4 -> "KEY"
+    else -> (tempoNames.getOrNull(tempo) ?: "") + (if (sync == 2) " D" else if (sync == 3) " T" else "")
+}
+
+@Composable
+private fun TempoStepper(value: Int, color: Color, onChange: (Int) -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(3.dp)).background(VC.widgetBg),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KnobLabel("TEMPO")
+        Box(Modifier.size(20.dp, 22.dp).tap { onChange(max(0, value - 1)) }, contentAlignment = Alignment.Center) {
+            Chevron(0, VC.labelText)
+        }
+        Txt(tempoNames.getOrNull(value) ?: "", 9f, color, mono = true, align = TextAlign.Center, modifier = Modifier.width(34.dp))
+        Box(Modifier.size(20.dp, 22.dp).tap { onChange(min(tempoNames.size - 1, value + 1)) }, contentAlignment = Alignment.Center) {
+            Chevron(1, VC.labelText)
+        }
+    }
+}
+
+/** RND 1–4: STYLE · RATE · SYNC (SEC/TEMPO/DOT/TRIP/KEY + TEMPO) · STEREO (random_N_*). */
 @Composable
 private fun RandomPanel() {
     val s = LocalSynth.current
@@ -1582,6 +2463,10 @@ private fun RandomPanel() {
     val n = tab + 1
     fun k(suffix: String) = "random_${n}_$suffix"
     val style = s.i(k("style"), 0)
+    val rate = s.f(k("frequency"), 0.5f)           // 0.5 → log2(Hz) = 1
+    val sync = s.i(k("sync"), 1)
+    val tempo = s.i(k("tempo"), 8).coerceIn(0, tempoNames.size - 1)
+    val stereo = s.b(k("stereo"))
 
     Panel(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -1597,33 +2482,62 @@ private fun RandomPanel() {
                 }
                 LinkButton("random_$n")
             }
-            Row(
-                Modifier.fillMaxWidth().padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Txt("STYLE", 7f, VC.labelText, FontWeight.Normal)
-                    Row(
-                        Modifier.clip(RoundedCornerShape(3.dp)).background(VC.widgetBg),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(18.dp, 22.dp).tap { s.setI(k("style"), max(0, style - 1)) }, contentAlignment = Alignment.Center) {
-                            Chevron(0, VC.labelText)
+            Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // STYLE
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Txt("STYLE", 7f, VC.labelText, FontWeight.Normal)
+                        Row(
+                            Modifier.clip(RoundedCornerShape(3.dp)).background(VC.widgetBg),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(18.dp, 22.dp).tap { s.setI(k("style"), max(0, style - 1)) }, contentAlignment = Alignment.Center) {
+                                Chevron(0, VC.labelText)
+                            }
+                            Txt(
+                                randomStyleNames[min(style, randomStyleNames.size - 1)], 9f, VC.gold,
+                                align = TextAlign.Center, modifier = Modifier.width(56.dp),
+                            )
+                            Box(Modifier.size(18.dp, 22.dp).tap { s.setI(k("style"), min(randomStyleNames.size - 1, style + 1)) }, contentAlignment = Alignment.Center) {
+                                Chevron(1, VC.labelText)
+                            }
                         }
-                        Txt(
-                            randomStyleNames[min(style, randomStyleNames.size - 1)], 9f, VC.gold,
-                            align = TextAlign.Center, modifier = Modifier.width(56.dp),
-                        )
-                        Box(Modifier.size(18.dp, 22.dp).tap { s.setI(k("style"), min(randomStyleNames.size - 1, style + 1)) }, contentAlignment = Alignment.Center) {
-                            Chevron(1, VC.labelText)
+                    }
+                    // RATE (log2 Hz como lfo_N_frequency; en modos TEMPO el valor lo da TEMPO)
+                    VitalKnob(
+                        "RATE", rate, { s.setF(k("frequency"), it, it * 16f - 7f) },
+                        size = 32.dp, color = VC.gold, modDestination = k("frequency"),
+                        valueText = syncedRateText(rate, sync, tempo), showsValue = true,
+                    )
+                    // STEREO
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Txt("STEREO", 7f, VC.labelText, FontWeight.Normal)
+                        Chip(
+                            if (stereo) "ON" else "OFF", stereo, VC.gold,
+                            size = 9f, padH = 10.dp, padV = 5.dp,
+                        ) { s.setB(k("stereo"), !stereo) }
+                    }
+                }
+
+                // SYNC
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Txt("SYNC", 7f, VC.labelText, FontWeight.Normal)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        listOf("SEC", "TEMPO", "DOT", "TRIP", "KEY").forEachIndexed { idx, name ->
+                            Chip(name, sync == idx, VC.gold, size = 7f, padH = 5.dp, padV = 4.dp) {
+                                s.setI(k("sync"), idx)
+                            }
                         }
                     }
                 }
-                VitalKnob(
-                    "RATE", s.f(k("frequency"), 0.25f), { s.setF(k("frequency"), it) },
-                    size = 32.dp, color = VC.gold, modDestination = k("frequency"),
-                )
+
+                if (sync in 1..3) {
+                    TempoStepper(tempo, VC.gold) { s.setI(k("tempo"), it) }
+                }
             }
         }
     }

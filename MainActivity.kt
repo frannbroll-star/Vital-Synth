@@ -3,6 +3,7 @@ package com.vitalsynth
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -17,6 +18,7 @@ import android.graphics.Typeface
 import android.view.WindowManager
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,6 +65,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -470,14 +473,96 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        synth.engine.allNotesOff()
-        if (synth.recording) synth.toggleRecording()
+        if (::synth.isInitialized) {
+            synth.engine.allNotesOff()
+            if (synth.recording) synth.toggleRecording()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
         wrapper.stop()
         super.onDestroy()
+    }
+
+    /** Renderiza C2 (MIDI 36) usando el grabador WAV nativo de Oboe y comparte el resultado. */
+    fun renderAndShareC2() {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val wav = File(cacheDir, "VitalSynth_C2_$stamp.wav")
+        val pfd = try {
+            ParcelFileDescriptor.open(
+                wav,
+                ParcelFileDescriptor.MODE_CREATE or
+                    ParcelFileDescriptor.MODE_TRUNCATE or
+                    ParcelFileDescriptor.MODE_WRITE_ONLY,
+            )
+        } catch (e: Throwable) {
+            Toast.makeText(this, "No se pudo crear el WAV: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        if (!wrapper.startRecording(pfd)) {
+            try { pfd.close() } catch (_: Throwable) {}
+            Toast.makeText(this, "El motor de audio todavía no está listo", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        wrapper.allNotesOff()
+        wrapper.noteOn(36, 0.9f)
+        // 1,5 s de nota + 350 ms de cola para capturar el release del preset.
+        mainHandler.postDelayed({
+            try { wrapper.noteOff(36) } catch (_: Throwable) {}
+            mainHandler.postDelayed({
+                try {
+                    wrapper.stopRecording()
+                    if (!wav.exists() || wav.length() <= 44L) {
+                        Toast.makeText(this, "No se pudo renderizar el WAV", Toast.LENGTH_LONG).show()
+                        return@postDelayed
+                    }
+
+                    // MediaStore proporciona un content:// URI compartible sin requerir
+                    // modificar AndroidManifest.xml ni declarar un FileProvider.
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, wav.name)
+                        put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC)
+                            put(MediaStore.Audio.Media.IS_PENDING, 1)
+                        }
+                    }
+                    val shareUri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                    if (shareUri == null) {
+                        Toast.makeText(this, "No se pudo preparar el archivo para compartir", Toast.LENGTH_LONG).show()
+                        return@postDelayed
+                    }
+                    val copied = contentResolver.openOutputStream(shareUri, "w")?.use { output ->
+                        wav.inputStream().use { input -> input.copyTo(output) }
+                        true
+                    } ?: false
+                    if (!copied) {
+                        contentResolver.delete(shareUri, null, null)
+                        Toast.makeText(this, "No se pudo copiar el WAV", Toast.LENGTH_LONG).show()
+                        return@postDelayed
+                    }
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        contentResolver.update(
+                            shareUri,
+                            ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                            null, null,
+                        )
+                    }
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "audio/wav"
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        clipData = android.content.ClipData.newUri(contentResolver, wav.name, shareUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(send, "Compartir WAV C2"))
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "Error al compartir WAV: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }, 350L)
+        }, 1500L)
     }
 
     private fun hideSystemBars() {
@@ -489,12 +574,14 @@ class MainActivity : ComponentActivity() {
 
 // ───────────────────────── Pantalla principal (VitalAUView) ─────────────────────────
 
-private val tabTitles = listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED")
+private val tabTitles = listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED", "WARP / NOISE")
 
 @Composable
 fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
+    val activity = LocalContext.current as? MainActivity
     CompositionLocalProvider(LocalSynth provides synth) {
         var tab by remember { mutableIntStateOf(0) }
+        var showPresetBrowser by remember { mutableStateOf(false) }
         var kbHeight by remember { mutableFloatStateOf(56f) }
         val kbH = kbHeight.coerceIn(40f, 110f)
 
@@ -509,7 +596,12 @@ fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
                 .windowInsetsPadding(WindowInsets.displayCutout)
         ) {
             Column(Modifier.fillMaxSize()) {
-                HeaderBar(tab) { tab = it }
+                HeaderBar(
+                    selectedTab = tab,
+                    onTab = { tab = it },
+                    onPresetClick = { showPresetBrowser = true },
+                    onExportC2 = { activity?.renderAndShareC2() },
+                )
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     MainBody(tab, maxWidth, wrapper)
                 }
@@ -548,6 +640,9 @@ fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
                 }
             }
         }
+        if (showPresetBrowser) {
+            PresetBrowserDialog(onDismiss = { showPresetBrowser = false })
+        }
     }
 }
 
@@ -573,7 +668,12 @@ private fun HeaderButton(
 }
 
 @Composable
-private fun HeaderBar(selectedTab: Int, onTab: (Int) -> Unit) {
+private fun HeaderBar(
+    selectedTab: Int,
+    onTab: (Int) -> Unit,
+    onPresetClick: () -> Unit,
+    onExportC2: () -> Unit,
+) {
     val s = LocalSynth.current
     Column {
         Row(
@@ -615,8 +715,15 @@ private fun HeaderBar(selectedTab: Int, onTab: (Int) -> Unit) {
             }
 
             // Patch + INIT
-            Txt(s.patchName, 12f, Color.White, FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 8.dp))
+            Txt(
+                s.patchName, 12f, Color.White, FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(3.dp))
+                    .tap(onPresetClick)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+            )
             HeaderButton("INIT") { s.resetToInit() }
+            HeaderButton("WAV C2", onClick = onExportC2)
             Box(Modifier.width(4.dp))
 
             // KEYS ON/OFF
@@ -659,30 +766,26 @@ private fun HeaderBar(selectedTab: Int, onTab: (Int) -> Unit) {
 
 @Composable
 private fun MainBody(tab: Int, maxWidth: Dp, wrapper: VitalEngineWrapper) {
-    val modWidth = (maxWidth * 0.437f).coerceIn(330.dp, 490.dp)
-    Row(Modifier.fillMaxSize()) {
-        // Izquierda: Macros + Pitch/Mod
-        MacrosColumn()
-        Box(Modifier.width(1.dp).fillMaxHeight().background(VC.panelEdge))
-
-        // Centro: OSC 1-3 + SMP + Filter 1-2
-        Box(Modifier.weight(1f).fillMaxHeight()) {
-            when (tab) {
-                0 -> VoiceTab()
-                1 -> EffectsTabAU(wrapper)
-                2 -> MatrixTabAU(wrapper)
-                else -> AdvancedTabAU(wrapper)
+    if (tab == 0) {
+        val modWidth = (maxWidth * 0.437f).coerceIn(330.dp, 490.dp)
+        Row(Modifier.fillMaxSize()) {
+            MacrosColumn()
+            Box(Modifier.width(1.dp).fillMaxHeight().background(VC.panelEdge))
+            Box(Modifier.weight(1f).fillMaxHeight()) { VoiceTab() }
+            Box(Modifier.width(modWidth).fillMaxHeight().verticalScroll(rememberScrollState()).padding(horizontal = 5.dp, vertical = 5.dp)) {
+                ModulationSidePanel()
             }
         }
-
-        // Derecha: ENV 1-6 + LFO 1-8 + RND 1-4
-        Box(
-            Modifier
-                .width(modWidth)
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 5.dp, vertical = 5.dp)
-        ) { ModulationSidePanel() }
+    } else {
+        Box(Modifier.fillMaxSize().padding(5.dp)) {
+            when (tab) {
+                1 -> EffectsTabFull()
+                2 -> MatrixTabFull()
+                3 -> AdvancedTabFull()
+                4 -> HyperpopWarpAndNoiseTab()
+                else -> VoiceTab()
+            }
+        }
     }
 }
 
