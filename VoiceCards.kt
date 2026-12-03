@@ -22,12 +22,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -179,7 +182,12 @@ private fun isFilterCutoff(destination: String) =
 /** Monto en pantalla (-1…1) → monto que recibe el motor. */
 internal fun engineModAmount(ui: Float, destination: String): Float {
     val v = ui.coerceIn(-1f, 1f)
-    return if (isFilterCutoff(destination)) (v * CUTOFF_MOD_SCALE).coerceIn(-1f, 1f) else v
+    return when {
+        destination == "osc_1_distortion_amount" || destination == "osc_2_distortion_amount" ->
+            (kotlin.math.sign(v) * kotlin.math.abs(v).pow(0.8f) * 1.35f).coerceIn(-1f, 1f)
+        isFilterCutoff(destination) -> (v * CUTOFF_MOD_SCALE).coerceIn(-1f, 1f)
+        else -> v
+    }
 }
 
 /** Inversa de [engineModAmount]. */
@@ -1471,6 +1479,53 @@ private val spectralMorphNames = listOf(
 )
 
 /** Mismo mapeo A/B que ProducersModule en iOS. */
+private enum class SerumWarpMode(val label: String, val distortionType: Int) {
+    OFF("OFF", 0),
+    SYNC("SYNC", 1),
+    BEND_PLUS("BEND +", 5),
+    BEND_MINUS("BEND -", 5),
+    PWM("PWM", 6),
+    ASYM_PLUS("ASYM +", 4),
+    QUANTIZE("QUANTIZE", 3),
+    FM_AB("FM (FROM B/A)", 7),
+    FM_SUB("FM (SUB)", 8),
+    FM_NOISE("FM (NOISE)", 9),
+    RM_AB("RM (FROM B/A)", 10),
+}
+
+private fun serumWarpModes(): List<SerumWarpMode> = SerumWarpMode.values().toList()
+
+private fun serumWarpModeFromVital(type: Int, vitalAmount: Float): SerumWarpMode = when (type) {
+    1 -> SerumWarpMode.SYNC
+    5 -> if (vitalAmount >= 0.5f) SerumWarpMode.BEND_PLUS else SerumWarpMode.BEND_MINUS
+    6 -> SerumWarpMode.PWM
+    4 -> SerumWarpMode.ASYM_PLUS
+    3 -> SerumWarpMode.QUANTIZE
+    7 -> SerumWarpMode.FM_AB
+    8 -> SerumWarpMode.FM_SUB
+    9 -> SerumWarpMode.FM_NOISE
+    10 -> SerumWarpMode.RM_AB
+    else -> SerumWarpMode.OFF
+}
+
+private fun serumWarpAmountToVital(mode: SerumWarpMode, amount: Float): Float = when (mode) {
+    SerumWarpMode.OFF -> 0f
+    SerumWarpMode.SYNC -> min(1f, 1.3f * amount)
+    SerumWarpMode.BEND_PLUS -> 0.5f + 0.5f * amount
+    SerumWarpMode.BEND_MINUS -> 0.5f - 0.5f * amount
+    SerumWarpMode.FM_AB, SerumWarpMode.FM_NOISE -> amount.coerceIn(0f, 1f).pow(0.8f)
+    else -> amount.coerceIn(0f, 1f)
+}
+
+private fun serumWarpAmountFromVital(mode: SerumWarpMode, vital: Float): Float = when (mode) {
+    SerumWarpMode.OFF -> 0f
+    SerumWarpMode.SYNC -> (vital / 1.3f).coerceIn(0f, 1f)
+    SerumWarpMode.BEND_PLUS -> ((vital - 0.5f) * 2f).coerceIn(0f, 1f)
+    SerumWarpMode.BEND_MINUS -> ((0.5f - vital) * 2f).coerceIn(0f, 1f)
+    SerumWarpMode.FM_AB, SerumWarpMode.FM_NOISE -> vital.coerceIn(0f, 1f).pow(1.25f)
+    else -> vital.coerceIn(0f, 1f)
+}
+
 private fun distortionNames(osc: Int): List<String> {
     val n = osc - 1
     val firstIdx = if (n == 0) 1 else 0
@@ -1817,21 +1872,80 @@ fun OscillatorSection(n: Int) {
             }
             VDivider()
 
-            // 7 · Distortion
-            Column(Modifier.width(88.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                ColHeader("DISTORT")
-                Spacer(Modifier.height(4.dp))
-                TypeBrowser(distortionNames(n), s.i(k("distortion_type"), 0), VC.gold) {
-                    s.setI(k("distortion_type"), it)
+            // 7 · Serum Warp / Distortion
+            Column(Modifier.width(112.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                ColHeader("WARP")
+                Spacer(Modifier.height(3.dp))
+                val vitalWarp = s.f(k("distortion_amount"), 0f)
+                val currentWarp = serumWarpModeFromVital(s.i(k("distortion_type"), 0), vitalWarp)
+                var warpMode by remember(n, currentWarp) { mutableStateOf(currentWarp) }
+                val warpAmount = serumWarpAmountFromVital(warpMode, vitalWarp)
+                val warpModes = serumWarpModes()
+                var warpMenu by remember { mutableStateOf(false) }
+
+                fun setWarpMode(next: SerumWarpMode) {
+                    val preserved = serumWarpAmountFromVital(warpMode, s.f(k("distortion_amount"), 0f))
+                    warpMode = next
+                    s.setI(k("distortion_type"), next.distortionType)
+                    s.setF(k("distortion_amount"), serumWarpAmountToVital(next, preserved))
                 }
-                Spacer(Modifier.height(4.dp))
-                val amt = s.f(k("distortion_amount"), 0.5f)
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SmallButton("‹", Modifier.size(18.dp)) {
+                        val i = warpModes.indexOf(warpMode)
+                        setWarpMode(warpModes[(i - 1 + warpModes.size) % warpModes.size])
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Txt(
+                            warpMode.label, 6.5f, VC.bodyText, FontWeight.SemiBold,
+                            align = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(VC.widgetBg)
+                                .tap { warpMenu = true }
+                                .padding(horizontal = 2.dp, vertical = 4.dp),
+                        )
+                        DropdownMenu(
+                            expanded = warpMenu,
+                            onDismissRequest = { warpMenu = false },
+                            modifier = Modifier.heightIn(max = 220.dp),
+                        ) {
+                            warpModes.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Txt(mode.label, 9f, if (mode == warpMode) VC.accent else VC.bodyText) },
+                                    onClick = { setWarpMode(mode); warpMenu = false },
+                                )
+                            }
+                        }
+                    }
+                    SmallButton("›", Modifier.size(18.dp)) {
+                        val i = warpModes.indexOf(warpMode)
+                        setWarpMode(warpModes[(i + 1) % warpModes.size])
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
                 VitalKnob(
-                    "AMT", amt, { s.setF(k("distortion_amount"), it) },
-                    size = 28.dp, color = VC.gold, modDestination = k("distortion_amount"),
-                    valueText = percentLabel(amt),
+                    "WARP", warpAmount,
+                    { value -> s.setF(k("distortion_amount"), serumWarpAmountToVital(warpMode, value)) },
+                    size = 24.dp, color = VC.gold, modDestination = k("distortion_amount"),
+                    showsValue = true,
                 )
-                Txt(percentLabel(amt), 8f, VC.gold, mono = true)
+                if (n == 1) {
+                    Spacer(Modifier.height(2.dp))
+                    Chip(
+                        "ENV2→FM 5%", false, VC.accent,
+                        Modifier.fillMaxWidth(), size = 7f, padH = 3.dp, padV = 4.dp,
+                    ) {
+                        s.setI("osc_1_distortion_type", 7)
+                        s.setModAmount("env_2", "osc_1_distortion_amount", 0.19f)
+                        s.setF("env_2_decay", 0.705f)
+                        s.setF("env_2_sustain", 0f)
+                        s.setF("env_2_attack", 0f)
+                        s.setF("env_2_release", 0.416f)
+                        s.setF("env_2_decay_power", -3.5f)
+                    }
+                }
             }
         }
     }
