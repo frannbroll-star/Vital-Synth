@@ -41,6 +41,18 @@ private data class BrowserPreset(
 private val presetFolders = listOf("ALL", "FAVORITES", "INIT", "USER", "FACTORY")
 private val presetStyles = listOf("BASS", "LEAD", "KEYS", "PAD", "PERC", "SEQ", "SFX", "TEMPLATE")
 
+private val ALL_VITAL_PARAMS = listOf(
+    "osc_1_level", "osc_1_pan", "osc_1_transpose", "osc_1_tune", "osc_1_detune", "osc_1_phase", "osc_1_random_phase", "osc_1_distortion_type", "osc_1_distortion_amount", "osc_1_wavetable_position", "osc_1_spectral_unison", "osc_1_unison_detune", "osc_1_unison_voices", "osc_1_harmonic_spread",
+    "osc_2_level", "osc_2_pan", "osc_2_transpose", "osc_2_tune", "osc_2_detune", "osc_2_phase", "osc_2_random_phase", "osc_2_distortion_type", "osc_2_distortion_amount", "osc_2_wavetable_position", "osc_2_spectral_unison", "osc_2_unison_detune", "osc_2_unison_voices", "osc_2_harmonic_spread",
+    "osc_3_level", "osc_3_pan", "osc_3_transpose", "osc_3_tune", "osc_3_detune", "osc_3_phase", "osc_3_random_phase", "osc_3_distortion_type", "osc_3_distortion_amount", "osc_3_wavetable_position", "osc_3_spectral_unison", "osc_3_unison_detune", "osc_3_unison_voices", "osc_3_harmonic_spread",
+    "filter_1_cutoff", "filter_1_resonance", "filter_1_drive", "filter_1_mix", "filter_1_model", "filter_1_aux", "filter_2_cutoff", "filter_2_resonance", "filter_2_drive", "filter_2_mix", "filter_2_model", "filter_2_aux",
+    "env_1_attack", "env_1_decay", "env_1_sustain", "env_1_release", "env_2_attack", "env_2_decay", "env_2_sustain", "env_2_release", "env_3_attack", "env_3_decay", "env_3_sustain", "env_3_release", "env_4_attack", "env_4_decay", "env_4_sustain", "env_4_release", "env_5_attack", "env_5_decay", "env_5_sustain", "env_5_release", "env_6_attack", "env_6_decay", "env_6_sustain", "env_6_release",
+    "lfo_1_delay", "lfo_1_fade", "lfo_1_frequency", "lfo_1_smooth", "lfo_2_delay", "lfo_2_fade", "lfo_2_frequency", "lfo_2_smooth", "lfo_3_delay", "lfo_3_fade", "lfo_3_frequency", "lfo_3_smooth", "lfo_4_delay", "lfo_4_fade", "lfo_4_frequency", "lfo_4_smooth", "lfo_5_delay", "lfo_5_fade", "lfo_5_frequency", "lfo_5_smooth", "lfo_6_delay", "lfo_6_fade", "lfo_6_frequency", "lfo_6_smooth", "lfo_7_delay", "lfo_7_fade", "lfo_7_frequency", "lfo_7_smooth", "lfo_8_delay", "lfo_8_fade", "lfo_8_frequency", "lfo_8_smooth",
+    "random_1_smooth", "random_1_rate", "random_2_smooth", "random_2_rate", "random_3_smooth", "random_3_rate", "random_4_smooth", "random_4_rate",
+    "sample_level", "sample_pitch", "sample_fine", "sample_pan", "sample_phase", "sample_keytrack", "sample_random_phase", "sample_loop", "sample_destination", "sample_on",
+    "chorus_mix", "chorus_time", "chorus_feedback", "chorus_rate", "chorus_depth", "compressor_mix", "compressor_attack", "compressor_release", "compressor_threshold", "compressor_ratio", "compressor_gain", "delay_mix", "delay_time", "delay_feedback", "delay_filter", "distortion_mix", "distortion_drive", "distortion_type", "eq_low", "eq_mid", "eq_high", "eq_mix", "filter_fx_cutoff", "filter_fx_resonance", "filter_fx_mix", "flanger_mix", "flanger_time", "flanger_feedback", "flanger_rate", "flanger_depth", "phaser_mix", "phaser_frequency", "phaser_feedback", "phaser_rate", "phaser_depth", "reverb_mix", "reverb_time", "reverb_pre_delay", "reverb_size", "reverb_damping", "volume", "polyphony", "legato", "portamento_time", "oversampling"
+)
+
 /**
  * Extensión compatible con la API SynthEngine entregada en el proyecto.
  *
@@ -389,19 +401,16 @@ fun PresetBrowserDialog(
                     val clean = presetName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
                     if (clean.isNotEmpty()) {
                         val settings = JSONObject()
-                        synth.params.forEach { (key, value) ->
-                            when (value) {
-                                is Number -> settings.put(key, value)
-                                is Boolean -> settings.put(key, value)
-                            }
+                        ALL_VITAL_PARAMS.forEach { key ->
+                            settings.put(key, synth.f(key))
                         }
 
                         val modulations = org.json.JSONArray()
                         synth.modulations.forEach { modulation ->
                             modulations.put(JSONObject().apply {
-                                put("source", modulation.source)
-                                put("destination", modulation.destination)
-                                put("amount", modulation.amount)
+                                put("source", modulation.src)
+                                put("destination", modulation.dst)
+                                put("amount", modulation.amt)
                             })
                         }
 
