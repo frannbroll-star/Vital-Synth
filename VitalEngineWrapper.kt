@@ -2,42 +2,101 @@ package com.vitalsynth
 
 import android.content.Context
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.File
 
+/**
+ * Los métodos JNI de jni_bridge.cpp se llaman Java_com_vitalsynth_VitalEngineWrapper_<nombre>,
+ * así que los `private external fun` llevan EXACTAMENTE esos nombres.
+ *
+ * Los públicos que comparten nombre y parámetros con un external (allNotesOff, setParameter,
+ * getParameter, initLfoShape, connectModulation, disconnectModulation, listModulationsJSON,
+ * stopRecording) reciben un parámetro `unused: Boolean = false` para evitar el choque de firmas.
+ * Desde fuera de la clase se siguen llamando igual (p. ej. wrapper.setParameter(n, v)).
+ * Dentro de la clase, la llamada sin `unused` resuelve al external.
+ */
 class VitalEngineWrapper {
-    companion object {
-        init {
-            System.loadLibrary("vitalsynth_jni")
-        }
+
+    private companion object {
+        const val TAG = "VitalEngine"
+        const val LIB = "vital_jni"
+        const val CH = 1
     }
 
+    /** true recién DESPUÉS de terminar startAudio(). Ningún native se llama antes. */
     @Volatile
-    private var nativeHandle: Long = 0L
+    private var isReady = false
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var created = false
+
+    @Volatile
+    private var appContext: Context? = null
+
+    // ───────────────────────── Ciclo de vida ─────────────────────────
 
     fun start(context: Context) {
-        if (nativeHandle != 0L) return
+        if (started) return
+        started = true
+        val app = context.applicationContext
+        appContext = app
         Thread(null, {
             try {
-                val wtDir = File(context.filesDir, "Wavetables").apply { mkdirs() }
-                val presetsDir = File(context.filesDir, "Presets").apply { mkdirs() }
-                copyAssetsIfNeeded(context, "Wavetables", wtDir)
+                System.loadLibrary(LIB)
 
-                val h = nativeCreate()
-                nativeConfigureAssets(h, wtDir.absolutePath, presetsDir.absolutePath)
-                nativeStart(h)
-                nativeHandle = h
+                val wtDir = File(app.filesDir, "Wavetables").apply { mkdirs() }
+                File(app.filesDir, "Presets").mkdirs()
+                copyAssetsIfNeeded(app, "Wavetables", wtDir)
+
+                if (startEngine()) {
+                    isReady = true
+                } else {
+                    Log.e(TAG, "No se pudo iniciar el audio (48000 ni 44100)")
+                }
             } catch (e: Throwable) {
+                Log.e(TAG, "Fallo al arrancar el motor", e)
                 e.printStackTrace()
             }
         }, "VitalAudioEngine", 8 * 1024 * 1024).start()
     }
 
+    /** create(48000.0) + startAudio(); si falla, reintenta con 44100.0. */
+    private fun startEngine(): Boolean {
+        for (rate in doubleArrayOf(48000.0, 44100.0)) {
+            try {
+                create(rate)
+                created = true
+                if (startAudio()) return true
+                Log.e(TAG, "startAudio() devolvió false con $rate Hz")
+            } catch (e: Throwable) {
+                Log.e(TAG, "create/startAudio falló con $rate Hz", e)
+            }
+            if (created) {
+                created = false
+                try {
+                    destroy()
+                } catch (e: Throwable) {
+                    Log.e(TAG, "destroy() falló tras el intento con $rate Hz", e)
+                }
+            }
+        }
+        return false
+    }
+
     fun stop() {
-        val h = nativeHandle
-        nativeHandle = 0L
-        if (h != 0L) {
-            nativeStop(h)
-            nativeDestroy(h)
+        isReady = false
+        started = false
+        if (created) {
+            created = false
+            try {
+                stopAudio()
+                destroy()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Fallo al detener el motor", e)
+            }
         }
     }
 
@@ -53,51 +112,139 @@ class VitalEngineWrapper {
         }
     }
 
-    fun noteOn(note: Int, velocity: Float = 0.85f) { if (nativeHandle != 0L) nativeNoteOn(nativeHandle, note, velocity) }
-    fun noteOff(note: Int) { if (nativeHandle != 0L) nativeNoteOff(nativeHandle, note) }
-    fun allNotesOff() { if (nativeHandle != 0L) nativeAllNotesOff(nativeHandle) }
-    fun setPitchWheel(value: Float) { if (nativeHandle != 0L) nativeSetPitchWheel(nativeHandle, value) }
-    fun setModWheel(value: Float) { if (nativeHandle != 0L) nativeSetModWheel(nativeHandle, value) }
+    // ───────────────────────── API pública (la que usa MainActivity) ─────────────────────────
 
-    fun setParameter(name: String, value: Float) { if (nativeHandle != 0L) nativeSetParameter(nativeHandle, name, value) }
-    fun getParameter(name: String): Float = if (nativeHandle != 0L) nativeGetParameter(nativeHandle, name) else 0f
-    fun loadWavetable(oscIndex: Int, name: String): Boolean = if (nativeHandle != 0L) nativeLoadWavetable(nativeHandle, oscIndex, name) else false
-    fun loadFactoryPreset(index: Int): Boolean = if (nativeHandle != 0L) nativeLoadFactoryPreset(nativeHandle, index) else false
+    fun noteOn(note: Int, velocity: Float = 0.85f) {
+        if (isReady) noteOn(note, velocity, CH)
+    }
 
-    fun connectModulation(source: String, dest: String, amount: Float): Boolean =
-        if (nativeHandle != 0L) nativeConnectModulation(nativeHandle, source, dest, amount) else false
+    fun noteOff(note: Int) {
+        if (isReady) noteOff(note, 0f, CH)
+    }
+
+    fun allNotesOff(unused: Boolean = false) {
+        if (isReady) allNotesOff()
+    }
+
+    fun setPitchWheel(value: Float) {
+        if (isReady) setPitchWheel(value, CH)
+    }
+
+    fun setModWheel(value: Float) {
+        if (isReady) setModWheel(value, CH)
+    }
+
+    fun setParameter(name: String, value: Float, unused: Boolean = false) {
+        if (isReady) setParameter(name, value)
+    }
+
+    fun getParameter(name: String, unused: Boolean = false): Float =
+        if (isReady) getParameter(name) else 0f
+
+    /**
+     * factor: 1, 2, 4 u 8. jni_bridge.cpp NO exporta setOversampling; lo que existe es el
+     * parámetro "oversampling" (índice 0..3 = 1x, 2x, 4x, 8x), cuyo setParameter ya dispara
+     * checkOversampling() en C++. Por eso se pasa por ahí y no por un external nuevo.
+     */
+    fun setOversampling(factor: Int, unused: Boolean = false) {
+        if (!isReady) return
+        val index = when (factor) {
+            1 -> 0
+            2 -> 1
+            4 -> 2
+            8 -> 3
+            else -> {
+                Log.w(TAG, "setOversampling: factor $factor no válido (usar 1, 2, 4 u 8)")
+                return
+            }
+        }
+        setParameter("oversampling", index.toFloat())
+    }
+
+    /** Lee <name>[.vitaltable] de filesDir/Wavetables o assets/Wavetables y lo carga en el oscilador. */
+    fun loadWavetable(oscIndex: Int, name: String): Boolean {
+        if (!isReady) return false
+        return try {
+            val bytes = readWavetableBytes(name) ?: return false
+            loadWavetableFromJSON(bytes, oscIndex)
+        } catch (e: Throwable) {
+            Log.e(TAG, "loadWavetable($oscIndex, $name) falló", e)
+            false
+        }
+    }
+
+    fun loadFactoryPreset(index: Int): Boolean {
+        if (!isReady) return false
+        loadDefaultWavetables()
+        return true
+    }
+
+    fun initLfoShape(lfo: Int, shape: Int, unused: Boolean = false): Boolean =
+        if (isReady) initLfoShape(lfo, shape) else false
+
+    fun connectModulation(source: String, dest: String, amount: Float, unused: Boolean = false): Boolean =
+        if (isReady) connectModulation(source, dest, amount) else false
+
     fun setModulationAmount(source: String, dest: String, amount: Float) {
-        if (nativeHandle != 0L) nativeSetModulationAmount(nativeHandle, source, dest, amount)
+        if (isReady) setModulationAmount(amount, source, dest)
     }
-    fun disconnectModulation(source: String, dest: String) {
-        if (nativeHandle != 0L) nativeDisconnectModulation(nativeHandle, source, dest)
+
+    fun disconnectModulation(source: String, dest: String, unused: Boolean = false) {
+        if (isReady) disconnectModulation(source, dest)
     }
-    fun listModulationsJSON(): String =
-        if (nativeHandle != 0L) nativeListModulationsJSON(nativeHandle) else "[]"
+
+    fun listModulationsJSON(unused: Boolean = false): String =
+        if (isReady) listModulationsJSON() else "[]"
 
     fun startRecording(pfd: ParcelFileDescriptor): Boolean =
-        if (nativeHandle != 0L) nativeStartRecording(nativeHandle, pfd.detachFd()) else false
-    fun stopRecording(): Long =
-        if (nativeHandle != 0L) nativeStopRecording(nativeHandle) else 0L
+        if (isReady) startRecording(pfd.detachFd()) else false
 
-    private external fun nativeCreate(): Long
-    private external fun nativeDestroy(handle: Long)
-    private external fun nativeStart(handle: Long): Boolean
-    private external fun nativeStop(handle: Long)
-    private external fun nativeConfigureAssets(handle: Long, wtDir: String, presetsDir: String)
-    private external fun nativeNoteOn(handle: Long, note: Int, velocity: Float)
-    private external fun nativeNoteOff(handle: Long, note: Int)
-    private external fun nativeAllNotesOff(handle: Long)
-    private external fun nativeSetPitchWheel(handle: Long, value: Float)
-    private external fun nativeSetModWheel(handle: Long, value: Float)
-    private external fun nativeSetParameter(handle: Long, name: String, value: Float)
-    private external fun nativeGetParameter(handle: Long, name: String): Float
-    private external fun nativeLoadWavetable(handle: Long, oscIndex: Int, name: String): Boolean
-    private external fun nativeLoadFactoryPreset(handle: Long, index: Int): Boolean
-    private external fun nativeConnectModulation(handle: Long, source: String, dest: String, amount: Float): Boolean
-    private external fun nativeSetModulationAmount(handle: Long, source: String, dest: String, amount: Float)
-    private external fun nativeDisconnectModulation(handle: Long, source: String, dest: String)
-    private external fun nativeListModulationsJSON(handle: Long): String
-    private external fun nativeStartRecording(handle: Long, fd: Int): Boolean
-    private external fun nativeStopRecording(handle: Long): Long
+    fun stopRecording(unused: Boolean = false): Long {
+        if (isReady) stopRecording()
+        return 0L
+    }
+
+    // ───────────────────────── Helpers ─────────────────────────
+
+    private fun readWavetableBytes(name: String): ByteArray? {
+        val ctx = appContext ?: return null
+        val bases = linkedSetOf(name, name.replace(' ', '_'))
+        val candidates = bases.flatMap { listOf(it, "$it.vitaltable") }.distinct()
+
+        val dir = File(ctx.filesDir, "Wavetables")
+        for (c in candidates) {
+            val f = File(dir, c)
+            if (f.isFile) return f.readBytes()
+        }
+        for (c in candidates) {
+            try {
+                return ctx.assets.open("Wavetables/$c").use { it.readBytes() }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    // ───────────────────────── JNI: las 20 funciones exactas de jni_bridge.cpp ─────────────────────────
+
+    private external fun create(sampleRate: Double)
+    private external fun destroy()
+    private external fun startAudio(): Boolean
+    private external fun stopAudio()
+    private external fun noteOn(note: Int, velocity: Float, channel: Int)
+    private external fun noteOff(note: Int, lift: Float, channel: Int)
+    private external fun allNotesOff()
+    private external fun setPitchWheel(value: Float, channel: Int)
+    private external fun setModWheel(value: Float, channel: Int)
+    private external fun setParameter(name: String, value: Float)
+    private external fun getParameter(name: String): Float
+    private external fun loadDefaultWavetables()
+    private external fun loadWavetableFromJSON(json: ByteArray, osc: Int): Boolean
+    private external fun initLfoShape(lfo: Int, shape: Int): Boolean
+    private external fun connectModulation(source: String, dest: String, amount: Float): Boolean
+    private external fun setModulationAmount(amount: Float, source: String, dest: String)
+    private external fun disconnectModulation(source: String, dest: String)
+    private external fun listModulationsJSON(): String
+    private external fun startRecording(fd: Int): Boolean
+    private external fun stopRecording()
 }
