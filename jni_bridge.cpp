@@ -1327,6 +1327,18 @@ public:
             return false;
         }
     }
+
+    bool setLoadedSampleName(const std::string &name) {
+        try {
+            std::lock_guard<std::mutex> lock(_lock);
+            vital::Sample *sample = _engine ? _engine->getSample() : nullptr;
+            if (!sample) return false;
+            sample->setName(name);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1968,4 +1980,137 @@ JFN(jboolean, loadSampleFromData)(JNIEnv *env, jobject, jbyteArray floatData, ji
     std::vector<float> data((size_t)count);
     memcpy(data.data(), raw.data(), (size_t)count * sizeof(float));
     return c->loadSampleFromSamples(data.data(), count, sampleRate) ? JNI_TRUE : JNI_FALSE;
+}
+
+// ── Built-in noise and full wavetable frame helpers ──────────────────────────
+#define JFN_EXT(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_vitalsynth_VitalNativeExt_##name
+
+/// Ruido mono con loop sin clic: 0 = blanco, 1 = rosa, 2 = marrón.
+/// Termina con DC fuera, crossfade de empalme y nivel RMS ≈ 0.25.
+static std::vector<float> vitalGenerateNoise(int type, int count) {
+    if (count <= 4096) return {};
+    const int kXfade = 2048;
+    const int total = count + kXfade;                 // el exceso se usa para el crossfade
+    std::vector<float> raw((size_t)total);
+
+    uint32_t s = 0x9E3779B9u ^ (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    if (s == 0) s = 1u;
+    auto rnd = [&s]() -> float {                      // xorshift32 → [-1, 1)
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        return (float)((double)s / 2147483648.0 - 1.0);
+    };
+
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, brown = 0.0f;
+    for (int i = 0; i < total; ++i) {
+        const float w = rnd();
+        float v;
+        if (type == 1) {                              // rosa (Paul Kellet, versión económica)
+            b0 = 0.99765f * b0 + w * 0.0990460f;
+            b1 = 0.96300f * b1 + w * 0.2965164f;
+            b2 = 0.57000f * b2 + w * 1.0526913f;
+            v = b0 + b1 + b2 + w * 0.1848f;
+        } else if (type == 2) {                       // marrón (integrador con fuga)
+            brown = (brown + 0.02f * w) / 1.02f;
+            v = brown * 3.5f;
+        } else {                                      // blanco
+            v = w;
+        }
+        raw[(size_t)i] = v;
+    }
+
+    // Crossfade equal-power: el inicio se mezcla con la cola descartada → empalme sin clic.
+    std::vector<float> out((size_t)count);
+    for (int i = 0; i < count; ++i) out[(size_t)i] = raw[(size_t)i];
+    for (int i = 0; i < kXfade; ++i) {
+        const float t = (float)i / (float)kXfade;
+        const float a = std::sin(t * 1.5707963f);
+        const float b = std::cos(t * 1.5707963f);
+        out[(size_t)i] = raw[(size_t)i] * a + raw[(size_t)(count + i)] * b;
+    }
+
+    // Quitar DC y llevar a RMS ≈ 0.25 (sin pasar de ±0.98).
+    double mean = 0.0;
+    for (float v : out) mean += v;
+    mean /= (double)count;
+    double sq = 0.0;
+    for (float &v : out) { v -= (float)mean; sq += (double)v * (double)v; }
+    const double rms = std::sqrt(sq / (double)count);
+    const float gain = rms > 1.0e-9 ? (float)(0.25 / rms) : 1.0f;
+    for (float &v : out) v = std::max(-0.98f, std::min(0.98f, v * gain));
+    return out;
+}
+
+/// type: 0 = WHITE · 1 = PINK · 2 = BROWN. Carga el ruido en el sampler (SMP) y
+/// devuelve el buffer de display (256 puntos) para dibujar la onda; null si falla.
+/// El loop (sample_loop = 1) lo activa Kotlin.
+JFN_EXT(jfloatArray, loadBuiltInNoise)(JNIEnv *env, jobject, jint type) {
+    CORE_OR(nullptr);
+    if (type < 0 || type > 2) return nullptr;
+
+    constexpr int kNoiseRate  = 44100;
+    constexpr int kNoiseCount = kNoiseRate * 8;       // 8 s
+    std::vector<float> data = vitalGenerateNoise((int)type, kNoiseCount);
+    if (data.empty()) return nullptr;
+
+    if (!c->loadSampleFromSamples(data.data(), (int)data.size(), kNoiseRate)) return nullptr;
+
+    static const char *kNames[3] = { "White Noise", "Pink Noise", "Brown Noise" };
+    if (!c->setLoadedSampleName(kNames[type])) return nullptr;
+    return jFloatArray(env, c->getSampleDisplayBuffer());
+}
+
+/// Tabla completa del oscilador `osc` (0..2): numFrames × kWaveformSize (2048) floats
+/// concatenados, frame 0 primero. numFrames = length / 2048. null si no hay tabla.
+JFN_EXT(jfloatArray, getWavetableFrameSamples)(JNIEnv *env, jobject, jint osc) {
+    CORE_OR(nullptr);
+    const int kSize = vital::WaveFrame::kWaveformSize;
+    const int n = c->numFramesForOscillator(osc);
+    if (n <= 0) return nullptr;
+
+    std::vector<float> all((size_t)n * (size_t)kSize, 0.0f);
+    for (int f = 0; f < n; ++f) {
+        std::vector<float> fr = c->getFrameSamples(osc, f);
+        if ((int)fr.size() >= kSize)
+            std::copy(fr.begin(), fr.begin() + kSize, all.begin() + (size_t)f * (size_t)kSize);
+    }
+    return jFloatArray(env, all);
+}
+
+/// Reemplaza la tabla del oscilador `osc` por `numFrames` frames de 2048 samples
+/// (concatenados). Hace FFT por frame, postProcess y markUsed igual que
+/// loadWavetableFromSamples (publicación atómica, sin bloquear el hilo de audio).
+JFN_EXT(jboolean, applyWavetableFrameSamples)(JNIEnv *env, jobject, jint osc, jfloatArray samples, jint numFrames) {
+    CORE_OR(JNI_FALSE);
+    if (!samples) return JNI_FALSE;
+    const int kSize = vital::WaveFrame::kWaveformSize;
+    const int n = std::max(1, std::min((int)numFrames, vital::kNumOscillatorWaveFrames));
+
+    std::vector<float> v = jToFloats(env, samples);
+    if ((int)v.size() < n * kSize) return JNI_FALSE;
+    v.resize((size_t)n * (size_t)kSize);
+    for (float &x : v)
+        if (!std::isfinite(x)) x = 0.0f;
+
+    return c->loadWavetableFromSamples(v.data(), (int)v.size(), 44100, osc) ? JNI_TRUE : JNI_FALSE;
+}
+
+// ── NoiseSamplerBridge (sample import from synthesized noise / WAV) ───────────
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_vitalsynth_NoiseSamplerBridge_loadSamples(
+        JNIEnv *env, jobject, jfloatArray samples, jint sampleRate, jstring sampleName) {
+    CORE_OR(JNI_FALSE);
+    if (!samples) return JNI_FALSE;
+
+    std::vector<float> data = jToFloats(env, samples);
+    if (data.empty() || sampleRate <= 0) return JNI_FALSE;
+
+    if (!c->loadSampleFromSamples(data.data(), (int)data.size(), sampleRate))
+        return JNI_FALSE;
+
+    const std::string name = jToStr(env, sampleName);
+    if (!name.empty() && !c->setLoadedSampleName(name))
+        return JNI_FALSE;
+
+    return JNI_TRUE;
 }
