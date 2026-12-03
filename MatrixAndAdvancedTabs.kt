@@ -366,7 +366,7 @@ fun MatrixTabFull() {
 
             // ── Etiquetas de columna + lista (con scroll horizontal si el panel es angosto) ──
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val contentWidth = max(maxWidth, 470.dp)
+                val contentWidth = maxWidth.coerceAtLeast(470.dp)
                 Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
                     Column(Modifier.width(contentWidth).fillMaxHeight()) {
                         Row(
