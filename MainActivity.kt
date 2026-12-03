@@ -8,15 +8,21 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.graphics.Typeface
 import android.view.WindowManager
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -35,15 +41,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -53,13 +63,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.io.PrintStream
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -238,6 +256,143 @@ class WrapperSynthEngine(
     }
 }
 
+// ───────────────────────── Diagnóstico de crashes ─────────────────────────
+
+private val mainHandler = Handler(Looper.getMainLooper())
+
+object CrashLog {
+    /** Stack trace(s) acumulados; si no es null, se muestra en pantalla en rojo. */
+    var text by mutableStateOf<String?>(null)
+
+    /** true cuando CrashScreen (Compose) ya está dibujada. */
+    @Volatile var shown = false
+
+    /** La Activity lo asigna: pantalla de emergencia con Views, por si Compose murió. */
+    @Volatile var fallback: ((String) -> Unit)? = null
+
+    fun report(source: String, t: Throwable) {
+        val sw = StringWriter()
+        t.printStackTrace(PrintWriter(sw))
+        add(source, sw.toString())
+    }
+
+    @Synchronized
+    fun add(source: String, body: String) {
+        val entry = "[$source]\n$body"
+        val cur = text
+        val merged = if (cur == null) entry else cur + "\n\n" + entry
+        text = if (merged.length > 30000) merged.substring(0, 30000) + "\n…(recortado)" else merged
+        shown = false
+        // Si en ~0.8 s Compose no logró dibujar el error, usar la pantalla de emergencia.
+        mainHandler.postDelayed({
+            val t = text
+            if (!shown && t != null) fallback?.invoke(t)
+        }, 800)
+    }
+}
+
+/** Copia a CrashLog todo lo que se imprima por System.err con un stack trace (p. ej. e.printStackTrace()). */
+private class ErrTee(private val orig: PrintStream) : OutputStream() {
+    private val buf = ByteArrayOutputStream()
+    private val flushTask = Runnable {
+        val s = synchronized(buf) { val r = buf.toString("UTF-8"); buf.reset(); r }
+        if (s.contains("\tat ")) CrashLog.add("System.err", s.trim())
+    }
+
+    override fun write(b: Int) {
+        orig.write(b)
+        synchronized(buf) { buf.write(b) }
+        kick()
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        orig.write(b, off, len)
+        synchronized(buf) { if (buf.size() > 50000) buf.reset(); buf.write(b, off, len) }
+        kick()
+    }
+
+    override fun flush() = orig.flush()
+
+    private fun kick() {
+        mainHandler.removeCallbacks(flushTask)
+        mainHandler.postDelayed(flushTask, 300)
+    }
+}
+
+@Volatile private var catchersInstalled = false
+
+private fun installCrashCatchers() {
+    if (catchersInstalled) return
+    catchersInstalled = true
+
+    // Cualquier excepción no capturada en cualquier hilo → pantalla, sin cerrar la app.
+    Thread.setDefaultUncaughtExceptionHandler { t, e ->
+        CrashLog.report("hilo '${t.name}'", e)
+    }
+
+    // Excepciones en el hilo principal: mantener vivo el Looper en lugar de morir.
+    mainHandler.post {
+        while (true) {
+            try {
+                Looper.loop()
+            } catch (e: Throwable) {
+                CrashLog.report("hilo principal", e)
+            }
+        }
+    }
+
+    // e.printStackTrace() de hilos que atrapan sus propias excepciones (p. ej. VitalEngineWrapper.start).
+    try {
+        System.setErr(PrintStream(ErrTee(System.err), true))
+    } catch (_: Throwable) {}
+}
+
+@Composable
+private fun CrashScreen() {
+    SideEffect { CrashLog.shown = true }
+    val msg = CrashLog.text ?: ""
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF202326))
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .padding(12.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                "ERROR — mantené apretado para copiar",
+                style = TextStyle(color = Color(0xFFFF4B4B), fontSize = 12.sp, fontWeight = FontWeight.Bold),
+            )
+            BasicText(
+                "CERRAR AVISO",
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xFF34373A))
+                    .clickable { CrashLog.text = null }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+            )
+        }
+        Box(Modifier.height(8.dp))
+        SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                BasicText(
+                    msg,
+                    style = TextStyle(color = Color(0xFFFF4B4B), fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                )
+            }
+        }
+    }
+}
+
 // ───────────────────────── Activity ─────────────────────────
 
 class MainActivity : ComponentActivity() {
@@ -255,28 +410,58 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        volumeControlStream = AudioManager.STREAM_MUSIC
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (Build.VERSION.SDK_INT >= 28) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        CrashLog.fallback = { showCrashFallback(it) }
+        installCrashCatchers()
+        try {
+            volumeControlStream = AudioManager.STREAM_MUSIC
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= 28) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            hideSystemBars()
+
+            engine = WrapperSynthEngine(this, wrapper)
+            SynthHost.engine = engine
+            synth = SynthState(engine)
+            synth.requestWavetable = { osc ->
+                pendingOsc = osc
+                pickWavetable.launch(arrayOf("*/*"))
+            }
+
+            wrapper.start(this)   // ya crea su propio hilo de 8 MB; no se crea otro aquí
+
+            setContent {
+                if (CrashLog.text != null) CrashScreen() else VitalApp(synth, wrapper)
+            }
+        } catch (e: Throwable) {
+            CrashLog.report("onCreate", e)
+            try { setContent { CrashScreen() } } catch (_: Throwable) {}
         }
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        hideSystemBars()
+    }
 
-        engine = WrapperSynthEngine(this, wrapper)
-        SynthHost.engine = engine
-        synth = SynthState(engine)
-        synth.requestWavetable = { osc ->
-            pendingOsc = osc
-            pickWavetable.launch(arrayOf("*/*"))
+    /** Pantalla de emergencia (Views, sin Compose) con el mismo texto rojo desplazable. */
+    private fun showCrashFallback(text: String) {
+        runOnUiThread {
+            try {
+                CrashLog.shown = true
+                val tv = TextView(this).apply {
+                    this.text = text
+                    setTextColor(0xFFFF4B4B.toInt())
+                    textSize = 11f
+                    typeface = Typeface.MONOSPACE
+                    setTextIsSelectable(true)
+                    setPadding(32, 32, 32, 32)
+                }
+                setContentView(ScrollView(this).apply {
+                    setBackgroundColor(0xFF202326.toInt())
+                    addView(tv)
+                })
+            } catch (_: Throwable) {}
         }
-
-        wrapper.start(this)   // ya crea su propio hilo de 8 MB; no se crea otro aquí
-
-        setContent { VitalApp(synth, wrapper) }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
