@@ -782,7 +782,7 @@ private fun MainBody(tab: Int, maxWidth: Dp, wrapper: VitalEngineWrapper) {
                 1 -> EffectsTabFull()
                 2 -> MatrixTabFull()
                 3 -> AdvancedTabFull()
-                4 -> HyperpopWarpAndNoiseTab()
+                4 -> HyperpopNoiseTab()
                 else -> VoiceTab()
             }
         }
