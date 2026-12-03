@@ -82,7 +82,7 @@ fun SynthEngine.loadPresetFromJSON(json: String): Boolean {
                 val source = modulation.optString("source")
                 val destination = modulation.optString("destination")
                 if (source.isBlank() || destination.isBlank()) continue
-                setModAmount(source, destination, modulation.optDouble("amount", 0.0).toFloat())
+                setModulation(source, destination, engineModAmount(modulation.optDouble("amount", 0.0).toFloat(), destination))
             }
         }
         true
@@ -406,11 +406,11 @@ fun PresetBrowserDialog(
                         }
 
                         val modulations = org.json.JSONArray()
-                        synth.modulations.forEach { modulation ->
+                        synth.modsByDest.values.flatten().forEach { modulation ->
                             modulations.put(JSONObject().apply {
-                                put("source", modulation.src)
-                                put("destination", modulation.dst)
-                                put("amount", modulation.amt)
+                                put("source", modulation.source)
+                                put("destination", modulation.destination)
+                                put("amount", modulation.amount)
                             })
                         }
 
