@@ -279,7 +279,7 @@ fun HyperpopWarpAndNoiseTab() {
         if (ok) {
             synth.sampleName = preset.name
             synth.sampleDisplay = FloatArray(256) { i -> data[(i * (data.size - 1) / 255).coerceIn(0, data.lastIndex)] }
-            synth.set("sample_on", 1f)
+            synth.setB("sample_on", true)
             synth.setB("sample_loop", true)
             status = "LOADED · ${data.size} SAMPLES"
         } else {
@@ -312,7 +312,7 @@ fun HyperpopWarpAndNoiseTab() {
                     if (ok) {
                         synth.sampleName = "Imported WAV"
                         synth.sampleDisplay = FloatArray(256) { i -> samples[(i * (samples.size - 1).coerceAtLeast(0) / 255).coerceIn(0, samples.lastIndex)] }
-                        synth.set("sample_on", 1f)
+                        synth.setB("sample_on", true)
                         synth.setB("sample_loop", true)
                         status = "IMPORTED · ${samples.size} SAMPLES"
                     } else status = "NATIVE SAMPLE LOAD FAILED"
