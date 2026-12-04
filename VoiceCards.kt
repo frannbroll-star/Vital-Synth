@@ -185,7 +185,7 @@ private fun warpAmountCurve(distType: Int, uiVal: Float): Float {
     val a = kotlin.math.abs(uiVal).coerceIn(0f, 1f)
     return s * when (distType) {
         8 -> kotlin.math.min(1f, 1.5f * a)   // FM <- OSC 3 (FM Sub en mapping.py)
-        7 -> a.pow(1.5f)                      // FM <- OSC 1/2 (fm_osc en mapping.py)
+        7 -> a.pow(0.8f)                      // FM <- OSC 1/2 (fm en mapping.py)
         9 -> a.pow(0.8f)                      // FM <- SMP (fm en mapping.py)
         1 -> kotlin.math.min(1f, 1.3f * a)    // SYNC en mapping.py
         else -> a
@@ -201,7 +201,7 @@ private fun inverseWarpAmountCurve(distType: Int, engineVal: Float): Float {
     val a = kotlin.math.abs(engineVal).coerceIn(0f, 1f)
     return s * when (distType) {
         8 -> a / 1.5f
-        7 -> a.pow(1f / 1.5f)
+        7 -> a.pow(1f / 0.8f)
         9 -> a.pow(1f / 0.8f)
         1 -> a / 1.3f
         else -> a
@@ -358,36 +358,14 @@ class SynthState(val engine: SynthEngine) {
 
     fun modsTo(destination: String): List<ModConn> = modsByDest[destination] ?: emptyList()
 
-    /** Tipo de curva de distorsión del OSC dueño de [destination] (0 para cualquier otro destino). */
-    private fun distTypeFor(destination: String): Int {
-        if (!isDistortionAmount(destination)) return 0
-        val osc = destination.removePrefix("osc_").substringBefore('_').toIntOrNull() ?: return 0
-        return curveDistType(osc, i(destination.removeSuffix("amount") + "type"))
-    }
-
     /** Monto en pantalla → motor. En distortion_amount con curva, es el incremento real sobre la base actual. */
-    private fun engineModAmount(source: String, destination: String, uiAmount: Float): Float {
-        val distType = distTypeFor(destination)
-        if (isDistortionAmount(destination) && distType in setOf(1, 7, 8, 9)) {
-            val v = uiAmount.coerceIn(-1f, 1f)
-            val baseUi = f(destination, 0f).coerceIn(0f, 1f)
-            val targetUi = (baseUi + v).coerceIn(0f, 1f)
-            return (warpAmountCurve(distType, targetUi) - warpAmountCurve(distType, baseUi)).coerceIn(-1f, 1f)
-        }
-        return engineModAmount(uiAmount, destination, distType)
+    private fun engineModAmount(destination: String, uiAmount: Float): Float {
+        return engineModAmount(uiAmount, destination, 0)
     }
 
     /** Inversa de [engineModAmount] sobre la base actual. */
-    private fun uiModAmount(source: String, destination: String, engineAmount: Float): Float {
-        val distType = distTypeFor(destination)
-        if (isDistortionAmount(destination) && distType in setOf(1, 7, 8, 9)) {
-            val v = engineAmount.coerceIn(-1f, 1f)
-            val baseUi = f(destination, 0f).coerceIn(0f, 1f)
-            val baseEng = warpAmountCurve(distType, baseUi)
-            val targetUi = inverseWarpAmountCurve(distType, (baseEng + v).coerceIn(0f, 1f))
-            return (targetUi - baseUi).coerceIn(-1f, 1f)
-        }
-        return uiModAmount(engineAmount, destination, distType)
+    private fun uiModAmount(destination: String, engineAmount: Float): Float {
+        return uiModAmount(engineAmount, destination, 0)
     }
 
     /** Cambia el tipo de distorsión y reenvía AMT y sus modulaciones con la curva nueva. */
@@ -431,7 +409,7 @@ class SynthState(val engine: SynthEngine) {
         val row = (old ?: ModConn(source, destination, amount)).copy(amount = amount)
         val newList = if (old == null) list + row else list.map { if (it.source == source) row else it }
         modsByDest = modsByDest + (destination to newList)
-        engine.setModulation(source, destination, engineModAmount(source, destination, amount))
+        engine.setModulation(source, destination, engineModAmount(destination, amount))
     }
 
     fun removeMod(source: String, destination: String) {
@@ -462,10 +440,10 @@ class SynthState(val engine: SynthEngine) {
             // Si el valor en pantalla produce lo que el motor informa, se conserva (evita saltos por redondeos).
             val kept = current.firstOrNull {
                 it.source == src && it.destination == dst &&
-                    abs(engineModAmount(src, dst, it.amount) - engineAmount) < 0.00001f
+                    abs(engineModAmount(dst, it.amount) - engineAmount) < 0.00001f
             }?.amount
             rows += ModConn(
-                src, dst, kept ?: uiModAmount(src, dst, engineAmount),
+                src, dst, kept ?: uiModAmount(dst, engineAmount),
                 bipolar = o.optBoolean("bipolar", false),
                 bypass = o.optBoolean("bypass", false),
             )
@@ -475,7 +453,7 @@ class SynthState(val engine: SynthEngine) {
         }.toMutableList()
         for (old in current) {
             // Si el monto convertido al motor es 0, el motor la desconecta: la fila fijada se conserva.
-            if (abs(engineModAmount(old.source, old.destination, old.amount)) < 0.00001f &&
+            if (abs(engineModAmount(old.destination, old.amount)) < 0.00001f &&
                 modKey(old.source, old.destination) in pinnedMods &&
                 result.none { it.source == old.source && it.destination == old.destination }
             ) result += old
@@ -2392,7 +2370,8 @@ private val lfoTargetNames = listOf(
 )
 
 private fun envTimeText(knob: Float, maxRaw: Float): String {
-    val sec = (knob * maxRaw).toDouble().pow(4.0)
+    val raw = kotlin.math.min(maxRaw, ENV_TIME_MAX * knob.coerceIn(0f, 1f).pow(1.25f))
+    val sec = raw.toDouble().pow(4.0)
     if (sec < 1.0) return "${(sec * 1000.0).roundToInt()} ms"
     return if (sec < 10.0) String.format(Locale.US, "%.2f s", sec) else String.format(Locale.US, "%.1f s", sec)
 }
@@ -2422,7 +2401,7 @@ private fun EnvPanel() {
     var tab by remember { mutableIntStateOf(0) }
     val n = tab + 1
     fun k(stage: String) = "env_${n}_$stage"
-    val attack = s.f(k("attack"), 0.05f)
+    val attack = s.f(k("attack"), 0.1733f)   // 5 ms, igual que jni_bridge.cpp
     val hold = s.f(k("hold"), 0f)
     val decay = s.f(k("decay"), 0.42f)
     val sustain = s.f(k("sustain"), 1f)
@@ -2445,22 +2424,32 @@ private fun EnvPanel() {
             }
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 EnvelopeShapeView(
-                    attack, hold, decay, sustain, release, curve * 12f - 6f, VC.modTeal,
+                    attack, hold, decay, sustain, release,
+                    (-17.5f * (curve - 0.5f)).coerceIn(-20f, 20f) + if (n == 1) 2f else 0f, VC.modTeal,
                     Modifier.fillMaxWidth().height(78.dp),
                 )
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     VitalKnob(
-                        "ATK", attack, { s.setF(k("attack"), it, it * ENV_TIME_MAX) },
+                        "ATK", attack, {
+                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            s.setF(k("attack"), it, raw)
+                        },
                         size = 34.dp, color = VC.modTeal, modDestination = k("attack"),
                         valueText = envTimeText(attack, ENV_TIME_MAX), showsValue = true,
                     )
                     VitalKnob(
-                        "HLD", hold, { s.setF(k("hold"), it, it * ENV_HOLD_MAX) },
+                        "HLD", hold, {
+                            val raw = kotlin.math.min(ENV_HOLD_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            s.setF(k("hold"), it, raw)
+                        },
                         size = 34.dp, color = VC.modTeal, modDestination = k("hold"),
                         valueText = envTimeText(hold, ENV_HOLD_MAX), showsValue = true,
                     )
                     VitalKnob(
-                        "DEC", decay, { s.setF(k("decay"), it, it * ENV_TIME_MAX) },
+                        "DEC", decay, {
+                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            s.setF(k("decay"), it, raw)
+                        },
                         size = 34.dp, color = VC.modTeal, modDestination = k("decay"),
                         valueText = envTimeText(decay, ENV_TIME_MAX), showsValue = true,
                     )
@@ -2469,13 +2458,25 @@ private fun EnvPanel() {
                         size = 34.dp, color = VC.modTeal, modDestination = k("sustain"), showsValue = true,
                     )
                     VitalKnob(
-                        "REL", release, { s.setF(k("release"), it, it * ENV_TIME_MAX) },
+                        "REL", release, {
+                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            s.setF(k("release"), it, raw)
+                        },
                         size = 34.dp, color = VC.modTeal, modDestination = k("release"),
                         valueText = envTimeText(release, ENV_TIME_MAX), showsValue = true,
                     )
                     VitalKnob(
-                        "CURVE", curve, { s.setF(k("decay_power"), it, it * 12f - 6f) },
-                        size = 34.dp, color = VC.gold, minValue = -6f, maxValue = 6f, showsValue = true,
+                        "CURVE", curve, {
+                            val basePower = (-17.5f * (it - 0.5f)).coerceIn(-20f, 20f)
+                            s.setF(k("attack_power"), it, basePower + if (n == 1) 3f else 0f)
+                            s.setF(k("decay_power"), it, basePower + if (n == 1) 2f else 0f)
+                            s.setF(k("release_power"), it, basePower + if (n == 1) 2f else 0f)
+                        },
+                        size = 34.dp, color = VC.gold, showsValue = true,
+                        valueText = String.format(
+                            Locale.US, "%+.1f",
+                            (-17.5f * (curve - 0.5f)).coerceIn(-20f, 20f) + if (n == 1) 2f else 0f,
+                        ),
                     )
                 }
             }
