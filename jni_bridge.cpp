@@ -226,6 +226,7 @@ public:
         _setRaw("osc_1_destination", 0.0f);
         _setRaw("osc_2_destination", 0.0f);
         _setRaw("osc_3_destination", 0.0f);
+        _setRaw("sample_destination", 0.0f);
 
         // Disable all FX (they're off by default but be explicit)
         _setRaw("reverb_on",       0.0f);
@@ -581,6 +582,9 @@ public:
             change.modulation_processor->setBipolar(
                 vital::ModulationConnection::isModulationSourceDefaultBipolar(source));
             _engine->connectModulation(change);
+            // Notify Vital only when a new routing is inserted. Updating the
+            // amount of an existing connection must stay sample-smooth.
+            _engine->modulationsChanged();
         }
 
         _modConnections[std::make_pair(source, destination)] = connection;

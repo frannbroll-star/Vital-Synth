@@ -1961,13 +1961,20 @@ private const val CUTOFF_MIN_NOTE = 15.51318f
 private const val CUTOFF_MAX_NOTE = 136.0f
 private val filterModelNames = listOf("ANL", "DIR", "LAD", "DIG", "DIO", "FMT", "CMB", "PHS")
 
-private fun cutoffNote(knob: Float): Float = CUTOFF_MIN_NOTE + knob.coerceIn(0f, 1f) * (CUTOFF_MAX_NOTE - CUTOFF_MIN_NOTE)
+/** Serum cutoff: logarithmic 8 Hz..22.05 kHz, then converted to Vital's MIDI-note unit. */
+private fun cutoffNote(knob: Float): Float {
+    val n = knob.coerceIn(0f, 1f).toDouble()
+    val hz = 8.0 * (22050.0 / 8.0).pow(n)
+    val note = 69.0 + 12.0 * (hz / 440.0).let { kotlin.math.ln(it) / kotlin.math.ln(2.0) }
+    return note.toFloat().coerceIn(CUTOFF_MIN_NOTE, CUTOFF_MAX_NOTE)
+}
 
 private fun engineCutoff(knob: Float, slope: FilterSlope): Float =
     (cutoffNote(knob) + slope.cutoffOffset).coerceIn(CUTOFF_MIN_NOTE, CUTOFF_MAX_NOTE)
 
 private fun cutoffLabel(knob: Float): String {
-    val hz = (440.0 * 2.0.pow((cutoffNote(knob) - 69.0) / 12.0)).coerceIn(20.0, 20000.0)
+    val n = knob.coerceIn(0f, 1f).toDouble()
+    val hz = (8.0 * (22050.0 / 8.0).pow(n)).coerceIn(20.0, 20000.0)
     return if (hz < 999.5) "${hz.roundToInt()} Hz" else String.format(Locale.US, "%.1f kHz", hz / 1000.0)
 }
 
@@ -1980,6 +1987,7 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
     val res = s.f(k("resonance"), 0.10f)
     val drive = s.f(k("drive"), 0f)
     val blend = s.f(k("blend"), 0f)
+    val mix = s.f(k("mix"), 1f)
     val keytrack = s.f(k("keytrack"), 0.5f)
     val model = s.i(k("model"), 0)
     val slope = FilterSlope.values()[s.i(k("slope_ui"), FilterSlope.LOW12.ordinal).coerceIn(0, FilterSlope.values().size - 1)]
@@ -2048,8 +2056,9 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                         s.setF(k("cutoff"), it, engineCutoff(it, slope))
                     }
                     FilterKnob("RES", res, percentLabel(res), k("resonance")) { s.setF(k("resonance"), it) }
-                    FilterKnob("DRIVE", drive, percentLabel(drive), k("drive")) { s.setF(k("drive"), it) }
+                    FilterKnob("DRIVE", drive, percentLabel(drive), k("drive")) { s.setF(k("drive"), it, it * 20f) }
                     FilterKnob("BLEND", blend, percentLabel(blend), k("blend")) { s.setF(k("blend"), it) }
+                    FilterKnob("MIX", mix, percentLabel(mix), k("mix")) { s.setF(k("mix"), it) }
                     FilterKnob("KEYTRK", keytrack, percentLabel(keytrack * 2f - 1f), k("keytrack")) {
                         s.setF(k("keytrack"), it, it * 2f - 1f)
                     }
@@ -2057,15 +2066,13 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
 
                 // Entradas O1 O2 O3 SMP (+ F1 en el filtro 2)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    val inputs = buildList {
-                        add("O1" to "filter_${n}_osc1_input")
-                        add("O2" to "filter_${n}_osc2_input")
-                        add("O3" to "filter_${n}_osc3_input")
-                        add("SMP" to "filter_${n}_sample_input")
-                        if (n == 2) add("F1" to "filter_2_filter_input")
-                    }
-                    inputs.forEach { (label, key) ->
-                        val isOn = s.b(key)
+                    val destinationInputs = if (n == 1) listOf(
+                        Triple("O1", "osc_1_destination", 0),
+                        Triple("O2", "osc_2_destination", 0),
+                        Triple("SMP", "sample_destination", 0),
+                    ) else emptyList()
+                    destinationInputs.forEach { (label, key, filterDestination) ->
+                        val isOn = s.i(key, 0) == filterDestination || s.i(key, 0) == 2
                         Txt(
                             label, 8f,
                             if (isOn) VC.rotaryBody else VC.labelText,
@@ -2074,8 +2081,19 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                                 .weight(1f)
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(if (isOn) VC.gold else VC.bodyHeading)
-                                .tap { s.setB(key, !isOn) }
+                                .tap { s.setI(key, if (isOn) 3 else filterDestination) }
                                 .padding(vertical = 4.dp),
+                        )
+                    }
+                    if (n == 2) {
+                        val key = "filter_2_filter_input"
+                        val isOn = s.b(key)
+                        Txt(
+                            "F1", 8f, if (isOn) VC.rotaryBody else VC.labelText,
+                            align = TextAlign.Center,
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(2.dp))
+                                .background(if (isOn) VC.gold else VC.bodyHeading)
+                                .tap { s.setB(key, !isOn) }.padding(vertical = 4.dp),
                         )
                     }
                 }
