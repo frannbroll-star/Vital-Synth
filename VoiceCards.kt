@@ -1532,7 +1532,8 @@ fun OscillatorSection(n: Int) {
     LaunchedEffect(n, isOsc3FmSource) {
         if (isOsc3FmSource) {
             s.setB("osc_3_on", true)
-            s.setF("osc_3_level", 0f)
+            s.setF("osc_3_level", 0.7071f)
+            s.setI("osc_3_destination", 3)
         }
     }
     val octText = if (semis != 0 && semis % 12 == 0) {
