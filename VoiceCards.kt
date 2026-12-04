@@ -189,6 +189,21 @@ internal fun uiModAmount(engineValue: Float, destination: String): Float {
     else engineValue.coerceIn(-1f, 1f)
 }
 
+/** Curva warp_amount de mapping.py ("fm_sub" para OSC 3; "fm" para el resto), simétrica en el signo. */
+private fun warpFmCurve(x: Float, mode: String): Float =
+    if (mode == "FM <- OSC 3") {
+        kotlin.math.sign(x) * kotlin.math.min(1f, 1.5f * kotlin.math.abs(x))
+    } else {
+        (kotlin.math.sign(x) * kotlin.math.abs(x).pow(0.8f)).coerceIn(-1f, 1f)
+    }
+
+/** Inversa de [warpFmCurve] (en OSC 3, lo saturado en ±1 vuelve como ±2/3). */
+private fun inverseWarpFmCurve(y: Float, mode: String): Float {
+    val v = y.coerceIn(-1f, 1f)
+    return if (mode == "FM <- OSC 3") v / 1.5f
+    else kotlin.math.sign(v) * kotlin.math.abs(v).pow(1.25f)
+}
+
 /** env_1 → E1 · lfo_2 → L2 · random_3 → R3 · macro_control_4 → M4 (AUModSourceDrag.shortName). */
 fun modShortName(source: String): String {
     val number = source.substringAfterLast('_', "")
@@ -298,8 +313,10 @@ class SynthState(val engine: SynthEngine) {
     }
 
     fun setI(name: String, v: Int) {
+        val oldValue = i(name)
         values[name] = v.toFloat()
         engine.setParam(name, v.toFloat())
+        if (name.endsWith("_distortion_type")) resendWarpFmMods(name, oldValue)
     }
 
     fun setB(name: String, on: Boolean) {
@@ -350,7 +367,39 @@ class SynthState(val engine: SynthEngine) {
         val row = (old ?: ModConn(source, destination, amount)).copy(amount = amount)
         val newList = if (old == null) list + row else list.map { if (it.source == source) row else it }
         modsByDest = modsByDest + (destination to newList)
-        engine.setModulation(source, destination, engineModAmount(amount, destination))
+        engine.setModulation(source, destination, engineAmountFor(source, destination, amount))
+    }
+
+    /** Modo Warp FM ("FM <- …") de [destination] si [source] es ENV/LFO y va a osc_N_distortion_amount; si no, null. */
+    private fun warpFmMode(source: String, destination: String, type: Int? = null): String? {
+        if (!source.startsWith("env_") && !source.startsWith("lfo_")) return null
+        val osc = (1..3).firstOrNull { destination == "osc_${it}_distortion_amount" } ?: return null
+        return distortionNames(osc).getOrNull(type ?: i("osc_${osc}_distortion_type", 0))
+            ?.takeIf { it.startsWith("FM <- ") }
+    }
+
+    /** Monto en escala UI → monto del motor, con la curva Warp FM cuando corresponde. */
+    private fun engineAmountFor(source: String, destination: String, ui: Float, type: Int? = null): Float {
+        val mode = warpFmMode(source, destination, type) ?: return engineModAmount(ui, destination)
+        return warpFmCurve(engineModAmount(ui, destination), mode)
+    }
+
+    /** Inversa de [engineAmountFor]. */
+    private fun uiAmountFor(source: String, destination: String, engineValue: Float): Float {
+        val mode = warpFmMode(source, destination) ?: return uiModAmount(engineValue, destination)
+        return uiModAmount(inverseWarpFmCurve(engineValue, mode), destination)
+    }
+
+    /** Al cambiar el tipo de distorsión, reenvía las modulaciones ENV/LFO cuyo monto de motor cambia. */
+    private fun resendWarpFmMods(typeName: String, oldType: Int) {
+        val destination = typeName.removeSuffix("type") + "amount"
+        for (c in modsTo(destination)) {
+            if (c.amount == 0f) continue
+            val amount = engineAmountFor(c.source, destination, c.amount)
+            if (amount != engineAmountFor(c.source, destination, c.amount, oldType)) {
+                engine.setModulation(c.source, destination, amount)
+            }
+        }
     }
 
     fun removeMod(source: String, destination: String) {
@@ -381,10 +430,10 @@ class SynthState(val engine: SynthEngine) {
             // Si el valor en pantalla produce lo que el motor informa, se conserva (evita saltos por redondeos).
             val kept = current.firstOrNull {
                 it.source == src && it.destination == dst &&
-                    abs(engineModAmount(it.amount, dst) - engineAmount) < 0.00001f
+                    abs(engineAmountFor(src, dst, it.amount) - engineAmount) < 0.00001f
             }?.amount
             rows += ModConn(
-                src, dst, kept ?: uiModAmount(engineAmount, dst),
+                src, dst, kept ?: uiAmountFor(src, dst, engineAmount),
                 bipolar = o.optBoolean("bipolar", false),
                 bypass = o.optBoolean("bypass", false),
             )
