@@ -176,8 +176,7 @@ static int vitalCountOtherAudioRateConnections(vital::ModulationConnectionBank &
     int count = 0;
     for (int i = 0; i < vital::kMaxModulationConnections; ++i) {
         vital::ModulationConnection *other = bank.atIndex(i);
-        if (other && other->modulation_processor &&
-            other->source_name == source &&
+        if (other->source_name == source &&
             other->destination_name != destination &&
             !other->modulation_processor->isControlRate())
             ++count;
@@ -227,7 +226,6 @@ public:
         _setRaw("osc_1_destination", 0.0f);
         _setRaw("osc_2_destination", 0.0f);
         _setRaw("osc_3_destination", 0.0f);
-        _setRaw("sample_destination", 0.0f);
 
         // Disable all FX (they're off by default but be explicit)
         _setRaw("reverb_on",       0.0f);
@@ -350,7 +348,6 @@ public:
     }
 
     float getParameter(const std::string &name) {
-        std::lock_guard<std::mutex> lock(_lock);
         auto it = _controls.find(name);
         if (it != _controls.end())
             return it->second->value();
@@ -368,7 +365,6 @@ public:
     // ─── Oscillator TUNE ─────────────────────────────────────────────────────
 
     float tuneForOscillator(int oscIndex) {
-        std::lock_guard<std::mutex> lock(_lock);
         const char *name = vitalTuneParamName(oscIndex);
         if (!name) return 0.0f;
         auto it = _controls.find(std::string(name));
@@ -464,7 +460,6 @@ public:
     }
 
     std::string wavetableNameForOscillator(int oscIndex) {
-        std::lock_guard<std::mutex> lock(_lock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return "";
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return "";
@@ -493,8 +488,7 @@ public:
         // Reuse a connection already present in Vital's bank before creating a new slot.
         for (int i = 0; i < vital::kMaxModulationConnections; ++i) {
             vital::ModulationConnection *c = bank.atIndex(i);
-            if (c && c->modulation_processor &&
-                c->source_name == src && c->destination_name == dst) {
+            if (c && c->source_name == src && c->destination_name == dst) {
                 c->modulation_processor->setBaseValue(amount);
                 _modConnections[key] = c;
                 return true;
@@ -515,11 +509,6 @@ public:
         change.poly_modulation_switch = _engine->getPolyModulationSwitch(dst);
         change.poly_destination       = _engine->getPolyModulationDestination(dst);
         change.destination_scale      = vital::Parameters::getParameterRange(dst);
-        if (!connection->modulation_processor) {
-            connection->source_name.clear();
-            connection->destination_name.clear();
-            return false;
-        }
         change.modulation_processor   = connection->modulation_processor.get();
         change.disconnecting          = false;
 
@@ -555,8 +544,7 @@ public:
         if (!connection) {
             for (int i = 0; i < vital::kMaxModulationConnections; ++i) {
                 vital::ModulationConnection *candidate = bank.atIndex(i);
-                if (candidate && candidate->modulation_processor &&
-                    candidate->source_name == source &&
+                if (candidate && candidate->source_name == source &&
                     candidate->destination_name == destination) {
                     connection = candidate;
                     break;
@@ -578,11 +566,6 @@ public:
             change.poly_modulation_switch = _engine->getPolyModulationSwitch(destination);
             change.poly_destination       = _engine->getPolyModulationDestination(destination);
             change.destination_scale      = vital::Parameters::getParameterRange(destination);
-            if (!connection->modulation_processor) {
-                connection->source_name.clear();
-                connection->destination_name.clear();
-                return;
-            }
             change.modulation_processor   = connection->modulation_processor.get();
             change.disconnecting          = false;
 
@@ -594,36 +577,32 @@ public:
             }
 
             change.num_audio_rate = vitalCountOtherAudioRateConnections(bank, source, destination);
-            change.modulation_processor->setBaseValue(0.0f);
+            change.modulation_processor->setBaseValue(amount);
             change.modulation_processor->setBipolar(
                 vital::ModulationConnection::isModulationSourceDefaultBipolar(source));
             _engine->connectModulation(change);
-            change.modulation_processor->setBaseValue(amount);
         }
 
-        if (!connection || !connection->modulation_processor) return;
         _modConnections[std::make_pair(source, destination)] = connection;
-        // Update the existing processor in place: do not reconnect/rebuild the
-        // modulation graph while the user drags the amount control.
         connection->modulation_processor->setBaseValue(amount);
     }
 
     void setModulationBipolar(bool bipolar, const std::string &source, const std::string &destination) {
         std::lock_guard<std::mutex> lock(_lock);
         if (auto *c = _modConnectionLocked(source, destination))
-            if (c->modulation_processor) c->modulation_processor->setBipolar(bipolar);
+            c->modulation_processor->setBipolar(bipolar);
     }
 
     void setModulationStereo(bool stereo, const std::string &source, const std::string &destination) {
         std::lock_guard<std::mutex> lock(_lock);
         if (auto *c = _modConnectionLocked(source, destination))
-            if (c->modulation_processor) c->modulation_processor->setStereo(stereo);
+            c->modulation_processor->setStereo(stereo);
     }
 
     void setModulationBypass(bool bypass, const std::string &source, const std::string &destination) {
         std::lock_guard<std::mutex> lock(_lock);
         auto *c = _modConnectionLocked(source, destination);
-        if (!c || !c->modulation_processor) return;
+        if (!c) return;
         int idx = c->modulation_processor->index();
         std::string name = "modulation_" + std::to_string(idx + 1) + "_bypass";
         auto it = _controls.find(name);
@@ -634,7 +613,7 @@ public:
     void setModulationPower(float power, const std::string &source, const std::string &destination) {
         std::lock_guard<std::mutex> lock(_lock);
         auto *c = _modConnectionLocked(source, destination);
-        if (!c || !c->modulation_processor) return;
+        if (!c) return;
         int idx = c->modulation_processor->index();
         // UI -1…1 → Vital control -10…10
         float raw = std::max(-10.0f, std::min(10.0f, power * 10.0f));
@@ -675,10 +654,6 @@ public:
         if (it == _modConnections.end()) return;
 
         vital::ModulationConnection *connection = it->second;
-        if (!connection || !connection->modulation_processor) {
-            _modConnections.erase(it);
-            return;
-        }
         vital::ModulationConnectionBank &bank = _engine->getModulationBank();
 
         vital::modulation_change change;
@@ -709,7 +684,6 @@ public:
         std::lock_guard<std::mutex> lock(_lock);
         json arr = json::array();
         for (const auto &entry : _modConnections) {
-            if (!entry.second || !entry.second->modulation_processor) continue;
             auto *proc = entry.second->modulation_processor.get();
             float amount = proc->currentBaseValue();
             int idx = proc->index();
@@ -1561,13 +1535,12 @@ private:
 //  Audio de salida con Oboe
 // ═════════════════════════════════════════════════════════════════════════════
 
-static std::shared_ptr<VitalCore> gCore;
-static std::mutex gCoreMutex;
+static std::atomic<VitalCore *> gCore{nullptr};
 static WavRecorder gRecorder;
 
 static std::mutex gStreamMutex;
 static std::shared_ptr<oboe::AudioStream> gStream;
-static std::atomic<bool> gWantAudio(false);
+static std::atomic<bool> gWantAudio{false};
 
 class OutCallback;
 static std::shared_ptr<OutCallback> gCallback;
@@ -1580,7 +1553,7 @@ public:
                                           void *audioData,
                                           int32_t numFrames) override {
         float *out = static_cast<float *>(audioData);
-        std::shared_ptr<VitalCore> core = std::atomic_load_explicit(&gCore, std::memory_order_acquire);
+        VitalCore *core = gCore.load(std::memory_order_acquire);
         if (!core) {
             memset(out, 0, (size_t)numFrames * 2 * sizeof(float));
             return oboe::DataCallbackResult::Continue;
@@ -1617,7 +1590,7 @@ private:
 
 /// Caller holds gStreamMutex.
 static bool openAndStartLocked() {
-    std::shared_ptr<VitalCore> core = std::atomic_load_explicit(&gCore, std::memory_order_acquire);
+    VitalCore *core = gCore.load();
     if (!core) return false;
     if (!gCallback) gCallback = std::make_shared<OutCallback>();
 
@@ -1736,8 +1709,8 @@ static jobjectArray jFrameList(JNIEnv *env, const FrameList &frames) {
 }
 
 #define JFN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_vitalsynth_VitalEngineWrapper_##name
-#define CORE_OR(retval) std::shared_ptr<VitalCore> c = std::atomic_load_explicit(&gCore, std::memory_order_acquire); if (!c) return retval
-#define CORE_VOID       std::shared_ptr<VitalCore> c = std::atomic_load_explicit(&gCore, std::memory_order_acquire); if (!c) return
+#define CORE_OR(retval) VitalCore *c = gCore.load(std::memory_order_acquire); if (!c) return retval
+#define CORE_VOID       VitalCore *c = gCore.load(std::memory_order_acquire); if (!c) return
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Ciclo de vida / audio / grabación
@@ -1745,26 +1718,24 @@ static jobjectArray jFrameList(JNIEnv *env, const FrameList &frames) {
 
 /// initWithSampleRate:
 JFN(void, create)(JNIEnv *, jobject, jdouble sampleRate) {
-    std::lock_guard<std::mutex> lock(gCoreMutex);
-    if (std::atomic_load_explicit(&gCore, std::memory_order_acquire)) return;
-    std::shared_ptr<VitalCore> core = std::make_shared<VitalCore>(sampleRate);
-    std::atomic_store_explicit(&gCore, std::move(core), std::memory_order_release);
+    if (gCore.load()) return;
+    gCore.store(new VitalCore(sampleRate), std::memory_order_release);
 }
 
 JFN(void, destroy)(JNIEnv *, jobject) {
     gRecorder.stop();
-    // Serialize teardown against create/startAudio. The audio callback holds its
-    // own shared_ptr snapshot, so VitalCore cannot be destroyed while rendering.
-    std::lock_guard<std::mutex> coreLock(gCoreMutex);
-    std::lock_guard<std::mutex> streamLock(gStreamMutex);
-    stopAudioLocked();
-    std::atomic_store_explicit(&gCore, std::shared_ptr<VitalCore>(), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gStreamMutex);
+        stopAudioLocked();
+    }
+    VitalCore *c = gCore.exchange(nullptr);
+    delete c;
 }
 
 /// Abre Oboe, hace engine.process(64) y arranca el stream.
 JFN(jboolean, startAudio)(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(gStreamMutex);
-    if (!std::atomic_load_explicit(&gCore, std::memory_order_acquire)) return JNI_FALSE;
+    if (!gCore.load()) return JNI_FALSE;
     if (gStream) return JNI_TRUE;
     gWantAudio.store(true);
     bool ok = openAndStartLocked();
