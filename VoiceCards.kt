@@ -115,7 +115,7 @@ import kotlin.math.sin
  *        - filter_N_keytrack      → -1 … 1
  *        - env_N_attack/decay/release → raw 0 … 2.37842 (tiempo = raw^4 s)
  *        - env_N_hold             → raw 0 … 1.41421
- *        - env_N_decay_power      → -6 … 6
+ *        - env_N_*_power          → -20 … 20 (env_power de mapping.py)
  *        - lfo_N_frequency        → log2(Hz) = -7 … 9
  *        - osc_N_transpose / sample_transpose → semitonos enteros
  *        - osc_N_pan / sample_pan / osc_N_tune → -1 … 1
@@ -170,58 +170,33 @@ data class ModConn(
     val bypass: Boolean = false,
 )
 
-/** El knob del filtro abarca 15.51318…136 (120.49 notas); el motor normaliza el monto sobre 8…136 (128). */
-private const val CUTOFF_MOD_SCALE = (136.0f - 15.51318f) / 128f
-
-private fun isFilterCutoff(destination: String) =
-    destination == "filter_1_cutoff" || destination == "filter_2_cutoff"
-
-private fun isDistortionAmount(destination: String) =
-    destination.startsWith("osc_") && destination.endsWith("_distortion_amount")
-
-/** Curva `warp_amount` de mapping.py para distortion_amount (conserva el signo). */
+/** Curva `warp_amount` de mapping.py por tipo de distorsión de Vital (solo para el valor base del knob AMT). */
 private fun warpAmountCurve(distType: Int, uiVal: Float): Float {
     val s = kotlin.math.sign(uiVal)
     val a = kotlin.math.abs(uiVal).coerceIn(0f, 1f)
     return s * when (distType) {
-        8 -> kotlin.math.min(1f, 1.5f * a)   // FM <- OSC 3 (FM Sub en mapping.py)
-        7 -> a.pow(0.8f)                      // FM <- OSC 1/2 (fm en mapping.py)
-        9 -> a.pow(0.8f)                      // FM <- SMP (fm en mapping.py)
-        1 -> kotlin.math.min(1f, 1.3f * a)    // SYNC en mapping.py
-        else -> a
+        0 -> 0f                               // "Off" → zero en mapping.py
+        1, 2 -> kotlin.math.min(1f, 1.3f * a) // Sync / Sync 1/2 Win. (tipo 1) y Sync Window (tipo 2) → sync
+        7, 9 -> a.pow(0.8f)                   // FM <- OSC (from B) y FM <- SMP (Noise) → fm
+        8 -> kotlin.math.min(1f, 1.5f * a)    // FM <- OSC 3 (FM Sub) → fm_sub
+        else -> a                             // same
     }
 }
 
 /** En OSC 3 el tipo 8 es FM <- OSC 2, así que usa la misma curva que el tipo 7. */
 private fun curveDistType(osc: Int, distType: Int): Int = if (osc == 3 && distType == 8) 7 else distType
 
-/** Inversa de [warpAmountCurve]; donde la curva satura en 1 devuelve el primer valor que llega a 1. */
-private fun inverseWarpAmountCurve(distType: Int, engineVal: Float): Float {
-    val s = kotlin.math.sign(engineVal)
-    val a = kotlin.math.abs(engineVal).coerceIn(0f, 1f)
-    return s * when (distType) {
-        8 -> a / 1.5f
-        7 -> a.pow(1f / 0.8f)
-        9 -> a.pow(1f / 0.8f)
-        1 -> a / 1.3f
-        else -> a
-    }
-}
-
-/** Monto en pantalla (-1…1) → monto que recibe el motor. [distType] solo afecta a distortion_amount. */
-internal fun engineModAmount(ui: Float, destination: String, distType: Int = 0): Float {
-    val v = ui.coerceIn(-1f, 1f)
-    if (isDistortionAmount(destination)) return warpAmountCurve(distType, v)
-    return if (isFilterCutoff(destination)) (v * CUTOFF_MOD_SCALE).coerceIn(-1f, 1f) else v
-}
+/**
+ * Monto en pantalla (-1…1) → monto que recibe el motor. mapping.py (route / SERUM_DEST_TO_VITAL) entrega los
+ * montos de modulación 1:1, sin curva ni escala por destino (ni filter_N_cutoff ni osc_N_distortion_amount).
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun engineModAmount(ui: Float, destination: String, distType: Int = 0): Float = ui.coerceIn(-1f, 1f)
 
 /** Inversa de [engineModAmount]. */
-internal fun uiModAmount(engineValue: Float, destination: String, distType: Int = 0): Float {
-    if (engineValue == 0f) return 0f
-    if (isDistortionAmount(destination)) return inverseWarpAmountCurve(distType, engineValue)
-    return if (isFilterCutoff(destination)) (engineValue / CUTOFF_MOD_SCALE).coerceIn(-1f, 1f)
-    else engineValue.coerceIn(-1f, 1f)
-}
+@Suppress("UNUSED_PARAMETER")
+internal fun uiModAmount(engineValue: Float, destination: String, distType: Int = 0): Float =
+    engineValue.coerceIn(-1f, 1f)
 
 /** env_1 → E1 · lfo_2 → L2 · random_3 → R3 · macro_control_4 → M4 (AUModSourceDrag.shortName). */
 fun modShortName(source: String): String {
@@ -358,17 +333,17 @@ class SynthState(val engine: SynthEngine) {
 
     fun modsTo(destination: String): List<ModConn> = modsByDest[destination] ?: emptyList()
 
-    /** Monto en pantalla → motor. En distortion_amount con curva, es el incremento real sobre la base actual. */
+    /** Monto en pantalla → motor (1:1, igual que route() de mapping.py). */
     private fun engineModAmount(destination: String, uiAmount: Float): Float {
         return engineModAmount(uiAmount, destination, 0)
     }
 
-    /** Inversa de [engineModAmount] sobre la base actual. */
+    /** Inversa de [engineModAmount]. */
     private fun uiModAmount(destination: String, engineAmount: Float): Float {
         return uiModAmount(engineAmount, destination, 0)
     }
 
-    /** Cambia el tipo de distorsión y reenvía AMT y sus modulaciones con la curva nueva. */
+    /** Cambia el tipo de distorsión y reenvía AMT (con la curva del tipo nuevo) y sus modulaciones. */
     fun setDistortionType(osc: Int, distType: Int) {
         setI("osc_${osc}_distortion_type", distType)
         val dest = "osc_${osc}_distortion_amount"
@@ -1900,7 +1875,7 @@ fun OscillatorSection(n: Int) {
                     }
                 }
                 if (isOsc3FmSource) {
-                    // Basic Shapes: SIN / TRI / SAW / SQR en frames 0 / 85 / 170 / 255.
+                    // Basic Shapes: SIN / TRI / SAW / SQR en frames 0 / 85 / 170 / 255 (wave_frame normalizado = frame / 256, como mapping.py).
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(1.dp),
@@ -1909,12 +1884,12 @@ fun OscillatorSection(n: Int) {
                             val frame = listOf(0f, 85f, 170f, 255f)[index]
                             Chip(
                                 label,
-                                kotlin.math.abs(s.f("osc_3_wave_frame", 0f) - frame) < 5f,
+                                kotlin.math.abs(s.f("osc_3_wave_frame", 0f) * 256f - frame) < 5f,
                                 VC.gold,
                                 size = 6f,
                                 padH = 2.dp,
                                 padV = 3.dp,
-                            ) { s.setF("osc_3_wave_frame", frame) }
+                            ) { s.setF("osc_3_wave_frame", frame / 256f) }
                         }
                     }
                     Row(
