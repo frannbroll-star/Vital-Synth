@@ -491,7 +491,6 @@ public:
             if (c && c->source_name == src && c->destination_name == dst) {
                 c->modulation_processor->setBaseValue(amount);
                 _modConnections[key] = c;
-                _engine->notifyModulationsChanged();
                 return true;
             }
         }
@@ -527,7 +526,6 @@ public:
             vital::ModulationConnection::isModulationSourceDefaultBipolar(src));
         _engine->connectModulation(change);
         _modConnections[key] = connection;
-        _engine->notifyModulationsChanged();
         return true;
     }
 
@@ -579,6 +577,7 @@ public:
             }
 
             change.num_audio_rate = vitalCountOtherAudioRateConnections(bank, source, destination);
+            change.modulation_processor->setBaseValue(amount);
             change.modulation_processor->setBipolar(
                 vital::ModulationConnection::isModulationSourceDefaultBipolar(source));
             _engine->connectModulation(change);
@@ -586,7 +585,6 @@ public:
 
         _modConnections[std::make_pair(source, destination)] = connection;
         connection->modulation_processor->setBaseValue(amount);
-        _engine->notifyModulationsChanged();
     }
 
     void setModulationBipolar(bool bipolar, const std::string &source, const std::string &destination) {
