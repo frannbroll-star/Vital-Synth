@@ -483,12 +483,17 @@ public:
     bool connectModulation(const std::string &src, const std::string &dst, float amount) {
         std::lock_guard<std::mutex> lock(_lock);
         auto key = std::make_pair(src, dst);
+        vital::ModulationConnectionBank &bank = _engine->getModulationBank();
 
-        // If already connected, just update the amount.
-        auto existing = _modConnections.find(key);
-        if (existing != _modConnections.end()) {
-            existing->second->modulation_processor->setBaseValue(amount);
-            return true;
+        // Reuse a connection already present in Vital's bank before creating a new slot.
+        for (int i = 0; i < vital::kMaxModulationConnections; ++i) {
+            vital::ModulationConnection *c = bank.atIndex(i);
+            if (c && c->source_name == src && c->destination_name == dst) {
+                c->modulation_processor->setBaseValue(amount);
+                _modConnections[key] = c;
+                _engine->notifyModulationsChanged();
+                return true;
+            }
         }
 
         // Validate BEFORE touching the bank.
@@ -499,7 +504,6 @@ public:
         if (!change.source || !change.mono_destination || !change.mono_modulation_switch)
             return false;
 
-        vital::ModulationConnectionBank &bank = _engine->getModulationBank();
         vital::ModulationConnection *connection = bank.createConnection(src, dst);
         if (!connection) return false;   // bank full
 
@@ -518,12 +522,12 @@ public:
         }
 
         change.num_audio_rate = vitalCountOtherAudioRateConnections(bank, src, dst);
-
         change.modulation_processor->setBaseValue(amount);
         change.modulation_processor->setBipolar(
             vital::ModulationConnection::isModulationSourceDefaultBipolar(src));
         _engine->connectModulation(change);
         _modConnections[key] = connection;
+        _engine->notifyModulationsChanged();
         return true;
     }
 
@@ -536,8 +540,53 @@ public:
 
     void setModulationAmount(float amount, const std::string &source, const std::string &destination) {
         std::lock_guard<std::mutex> lock(_lock);
-        if (auto *c = _modConnectionLocked(source, destination))
-            c->modulation_processor->setBaseValue(amount);
+        vital::ModulationConnectionBank &bank = _engine->getModulationBank();
+        vital::ModulationConnection *connection = _modConnectionLocked(source, destination);
+
+        if (!connection) {
+            for (int i = 0; i < vital::kMaxModulationConnections; ++i) {
+                vital::ModulationConnection *candidate = bank.atIndex(i);
+                if (candidate && candidate->source_name == source &&
+                    candidate->destination_name == destination) {
+                    connection = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (!connection) {
+            vital::modulation_change change;
+            change.source                 = _engine->getModulationSource(source);
+            change.mono_destination       = _engine->getMonoModulationDestination(destination);
+            change.mono_modulation_switch = _engine->getMonoModulationSwitch(destination);
+            if (!change.source || !change.mono_destination || !change.mono_modulation_switch)
+                return;
+
+            connection = bank.createConnection(source, destination);
+            if (!connection) return;
+
+            change.poly_modulation_switch = _engine->getPolyModulationSwitch(destination);
+            change.poly_destination       = _engine->getPolyModulationDestination(destination);
+            change.destination_scale      = vital::Parameters::getParameterRange(destination);
+            change.modulation_processor   = connection->modulation_processor.get();
+            change.disconnecting          = false;
+
+            if (change.poly_destination &&
+                change.poly_destination->router() == change.modulation_processor) {
+                connection->source_name.clear();
+                connection->destination_name.clear();
+                return;
+            }
+
+            change.num_audio_rate = vitalCountOtherAudioRateConnections(bank, source, destination);
+            change.modulation_processor->setBipolar(
+                vital::ModulationConnection::isModulationSourceDefaultBipolar(source));
+            _engine->connectModulation(change);
+        }
+
+        _modConnections[std::make_pair(source, destination)] = connection;
+        connection->modulation_processor->setBaseValue(amount);
+        _engine->notifyModulationsChanged();
     }
 
     void setModulationBipolar(bool bipolar, const std::string &source, const std::string &destination) {

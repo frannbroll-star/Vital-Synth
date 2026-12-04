@@ -258,12 +258,39 @@ fun HyperpopNoiseTab() {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("SMP READY") }
     var menu by remember { mutableStateOf(false) }
+    var userSelectedNoise by remember { mutableStateOf(false) }
 
     fun loadNoise(index: Int) {
+        userSelectedNoise = true
         noiseIndex = index.coerceIn(0, noisePresets.lastIndex)
     }
 
-    LaunchedEffect(noiseIndex) {
+    LaunchedEffect(Unit) {
+        if (s.sampleName.isBlank()) {
+            val preset = noisePresets[0]
+            val data = withContext(Dispatchers.Default) { noiseBuffer(preset.kind) }
+            var ok = false
+            repeat(24) {
+                if (!ok) {
+                    ok = withContext(Dispatchers.Default) {
+                        try { NoiseSamplerBridge.loadSamples(data, 44100, preset.name) } catch (_: Throwable) { false }
+                    }
+                    if (!ok) kotlinx.coroutines.delay(250)
+                }
+            }
+            if (ok) {
+                s.sampleName = preset.name
+                s.sampleDisplay = FloatArray(256) { i -> data[(i * (data.size - 1) / 255).coerceIn(0, data.lastIndex)] }
+                s.setB("sample_loop", true)
+                status = "LOADED · ${data.size} SAMPLES"
+            } else {
+                status = "SAMPLE LOAD FAILED · CHECK JNI BRIDGE"
+            }
+        }
+    }
+
+    LaunchedEffect(noiseIndex, userSelectedNoise) {
+        if (!userSelectedNoise) return@LaunchedEffect
         busy = true
         status = "SYNTHESIZING ${noisePresets[noiseIndex].name.uppercase()}…"
         val preset = noisePresets[noiseIndex]
