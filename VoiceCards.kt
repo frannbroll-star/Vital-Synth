@@ -176,15 +176,49 @@ private const val CUTOFF_MOD_SCALE = (136.0f - 15.51318f) / 128f
 private fun isFilterCutoff(destination: String) =
     destination == "filter_1_cutoff" || destination == "filter_2_cutoff"
 
-/** Monto en pantalla (-1…1) → monto que recibe el motor. */
-internal fun engineModAmount(ui: Float, destination: String): Float {
+private fun isDistortionAmount(destination: String) =
+    destination.startsWith("osc_") && destination.endsWith("_distortion_amount")
+
+/** Curva `warp_amount` de mapping.py para distortion_amount (conserva el signo). */
+private fun warpAmountCurve(distType: Int, uiVal: Float): Float {
+    val s = kotlin.math.sign(uiVal)
+    val a = kotlin.math.abs(uiVal).coerceIn(0f, 1f)
+    return s * when (distType) {
+        8 -> kotlin.math.min(1f, 1.5f * a)   // FM <- OSC 3 (FM Sub en mapping.py)
+        7 -> a.pow(1.5f)                      // FM <- OSC 1/2 (fm_osc en mapping.py)
+        9 -> a.pow(0.8f)                      // FM <- SMP (fm en mapping.py)
+        1 -> kotlin.math.min(1f, 1.3f * a)    // SYNC en mapping.py
+        else -> a
+    }
+}
+
+/** En OSC 3 el tipo 8 es FM <- OSC 2, así que usa la misma curva que el tipo 7. */
+private fun curveDistType(osc: Int, distType: Int): Int = if (osc == 3 && distType == 8) 7 else distType
+
+/** Inversa de [warpAmountCurve]; donde la curva satura en 1 devuelve el primer valor que llega a 1. */
+private fun inverseWarpAmountCurve(distType: Int, engineVal: Float): Float {
+    val s = kotlin.math.sign(engineVal)
+    val a = kotlin.math.abs(engineVal).coerceIn(0f, 1f)
+    return s * when (distType) {
+        8 -> a / 1.5f
+        7 -> a.pow(1f / 1.5f)
+        9 -> a.pow(1f / 0.8f)
+        1 -> a / 1.3f
+        else -> a
+    }
+}
+
+/** Monto en pantalla (-1…1) → monto que recibe el motor. [distType] solo afecta a distortion_amount. */
+internal fun engineModAmount(ui: Float, destination: String, distType: Int = 0): Float {
     val v = ui.coerceIn(-1f, 1f)
+    if (isDistortionAmount(destination)) return warpAmountCurve(distType, v)
     return if (isFilterCutoff(destination)) (v * CUTOFF_MOD_SCALE).coerceIn(-1f, 1f) else v
 }
 
 /** Inversa de [engineModAmount]. */
-internal fun uiModAmount(engineValue: Float, destination: String): Float {
+internal fun uiModAmount(engineValue: Float, destination: String, distType: Int = 0): Float {
     if (engineValue == 0f) return 0f
+    if (isDistortionAmount(destination)) return inverseWarpAmountCurve(distType, engineValue)
     return if (isFilterCutoff(destination)) (engineValue / CUTOFF_MOD_SCALE).coerceIn(-1f, 1f)
     else engineValue.coerceIn(-1f, 1f)
 }
@@ -324,6 +358,53 @@ class SynthState(val engine: SynthEngine) {
 
     fun modsTo(destination: String): List<ModConn> = modsByDest[destination] ?: emptyList()
 
+    /** Tipo de curva de distorsión del OSC dueño de [destination] (0 para cualquier otro destino). */
+    private fun distTypeFor(destination: String): Int {
+        if (!isDistortionAmount(destination)) return 0
+        val osc = destination.removePrefix("osc_").substringBefore('_').toIntOrNull() ?: return 0
+        return curveDistType(osc, i(destination.removeSuffix("amount") + "type"))
+    }
+
+    /** Monto en pantalla → motor. En distortion_amount con curva, es el incremento real sobre la base actual. */
+    private fun engineModAmount(source: String, destination: String, uiAmount: Float): Float {
+        val distType = distTypeFor(destination)
+        if (isDistortionAmount(destination) && distType in setOf(1, 7, 8, 9)) {
+            val v = uiAmount.coerceIn(-1f, 1f)
+            val baseUi = f(destination, 0f).coerceIn(0f, 1f)
+            val targetUi = (baseUi + v).coerceIn(0f, 1f)
+            return (warpAmountCurve(distType, targetUi) - warpAmountCurve(distType, baseUi)).coerceIn(-1f, 1f)
+        }
+        return engineModAmount(uiAmount, destination, distType)
+    }
+
+    /** Inversa de [engineModAmount] sobre la base actual. */
+    private fun uiModAmount(source: String, destination: String, engineAmount: Float): Float {
+        val distType = distTypeFor(destination)
+        if (isDistortionAmount(destination) && distType in setOf(1, 7, 8, 9)) {
+            val v = engineAmount.coerceIn(-1f, 1f)
+            val baseUi = f(destination, 0f).coerceIn(0f, 1f)
+            val baseEng = warpAmountCurve(distType, baseUi)
+            val targetUi = inverseWarpAmountCurve(distType, (baseEng + v).coerceIn(0f, 1f))
+            return (targetUi - baseUi).coerceIn(-1f, 1f)
+        }
+        return uiModAmount(engineAmount, destination, distType)
+    }
+
+    /** Cambia el tipo de distorsión y reenvía AMT y sus modulaciones con la curva nueva. */
+    fun setDistortionType(osc: Int, distType: Int) {
+        setI("osc_${osc}_distortion_type", distType)
+        val dest = "osc_${osc}_distortion_amount"
+        values[dest]?.let { setF(dest, it, warpAmountCurve(curveDistType(osc, distType), it)) }
+        resendMods(dest)
+    }
+
+    /** Reenvía las modulaciones activas de [destination] con el tipo y la base actuales. */
+    fun resendMods(destination: String) {
+        modsTo(destination)
+            .filter { it.amount != 0f && !it.bypass }
+            .forEach { setModAmount(it.source, it.destination, it.amount) }
+    }
+
     fun beginModEdit() {
         modEditing = true
     }
@@ -350,7 +431,7 @@ class SynthState(val engine: SynthEngine) {
         val row = (old ?: ModConn(source, destination, amount)).copy(amount = amount)
         val newList = if (old == null) list + row else list.map { if (it.source == source) row else it }
         modsByDest = modsByDest + (destination to newList)
-        engine.setModulation(source, destination, engineModAmount(amount, destination))
+        engine.setModulation(source, destination, engineModAmount(source, destination, amount))
     }
 
     fun removeMod(source: String, destination: String) {
@@ -381,10 +462,10 @@ class SynthState(val engine: SynthEngine) {
             // Si el valor en pantalla produce lo que el motor informa, se conserva (evita saltos por redondeos).
             val kept = current.firstOrNull {
                 it.source == src && it.destination == dst &&
-                    abs(engineModAmount(it.amount, dst) - engineAmount) < 0.00001f
+                    abs(engineModAmount(src, dst, it.amount) - engineAmount) < 0.00001f
             }?.amount
             rows += ModConn(
-                src, dst, kept ?: uiModAmount(engineAmount, dst),
+                src, dst, kept ?: uiModAmount(src, dst, engineAmount),
                 bipolar = o.optBoolean("bipolar", false),
                 bypass = o.optBoolean("bypass", false),
             )
@@ -393,7 +474,9 @@ class SynthState(val engine: SynthEngine) {
             it.amount != 0f || it.bypass || modKey(it.source, it.destination) in pinnedMods
         }.toMutableList()
         for (old in current) {
-            if (old.amount == 0f && modKey(old.source, old.destination) in pinnedMods &&
+            // Si el monto convertido al motor es 0, el motor la desconecta: la fila fijada se conserva.
+            if (abs(engineModAmount(old.source, old.destination, old.amount)) < 0.00001f &&
+                modKey(old.source, old.destination) in pinnedMods &&
                 result.none { it.source == old.source && it.destination == old.destination }
             ) result += old
         }
@@ -1832,9 +1915,10 @@ fun OscillatorSection(n: Int) {
                 ColHeader("DISTORT")
                 Spacer(Modifier.height(4.dp))
                 TypeBrowser(distortionNames(n), distortionType, VC.gold) { distType ->
-                    s.setI(k("distortion_type"), distType)
+                    s.setDistortionType(n, distType)
                     if (distType in 7..9 && s.f(k("distortion_amount"), 0.5f) == 0.5f) {
                         s.setF(k("distortion_amount"), 0f)
+                        s.resendMods(k("distortion_amount"))
                     }
                 }
                 if (isOsc3FmSource) {
@@ -1876,13 +1960,8 @@ fun OscillatorSection(n: Int) {
                 val amt = s.f(k("distortion_amount"), 0f)
                 VitalKnob(
                     "AMT", amt, {
-                        val engineVal = when (distortionType) {
-                            8 -> kotlin.math.min(1f, 1.5f * it)
-                            7, 9 -> it.pow(0.8f)
-                            1 -> kotlin.math.min(1f, 1.3f * it)
-                            else -> it
-                        }
-                        s.setF(k("distortion_amount"), it, engineVal)
+                        s.setF(k("distortion_amount"), it, warpAmountCurve(curveDistType(n, distortionType), it))
+                        s.resendMods(k("distortion_amount"))
                     },
                     size = 28.dp, color = VC.gold, modDestination = k("distortion_amount"),
                     valueText = percentLabel(amt),
