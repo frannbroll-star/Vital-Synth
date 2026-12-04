@@ -584,8 +584,6 @@ public:
             _engine->connectModulation(change);
             // Notify Vital only when a new routing is inserted. Updating the
             // amount of an existing connection must stay sample-smooth.
-            _engine->modulationsChanged();
-        }
 
         _modConnections[std::make_pair(source, destination)] = connection;
         connection->modulation_processor->setBaseValue(amount);
