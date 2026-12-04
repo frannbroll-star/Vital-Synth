@@ -1525,7 +1525,16 @@ fun OscillatorSection(n: Int) {
     fun k(suffix: String) = "osc_${n}_$suffix"
     val isOn = s.b(k("on"), n == 1)
     val waveform = s.i(k("waveform"), 0)
+    val distortionType = s.i(k("distortion_type"), 0)
+    val isOsc3FmSource = distortionNames(n).getOrNull(distortionType) == "FM <- OSC 3"
     val semis = s.f(k("transpose"), 0f).roundToInt()
+
+    LaunchedEffect(n, isOsc3FmSource) {
+        if (isOsc3FmSource) {
+            s.setB("osc_3_on", true)
+            s.setF("osc_3_level", 0f)
+        }
+    }
     val octText = if (semis != 0 && semis % 12 == 0) {
         val o = semis / 12
         if (o > 0) "(+$o oct)" else "($o oct)"
@@ -1583,7 +1592,7 @@ fun OscillatorSection(n: Int) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(148.dp)
+            .height(if (isOsc3FmSource) 172.dp else 148.dp)
             .clip(RoundedCornerShape(5.dp))
             .background(VC.body)
             .border(1.dp, VC.panelEdge, RoundedCornerShape(5.dp))
@@ -1821,8 +1830,43 @@ fun OscillatorSection(n: Int) {
             Column(Modifier.width(88.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
                 ColHeader("DISTORT")
                 Spacer(Modifier.height(4.dp))
-                TypeBrowser(distortionNames(n), s.i(k("distortion_type"), 0), VC.gold) {
+                TypeBrowser(distortionNames(n), distortionType, VC.gold) {
                     s.setI(k("distortion_type"), it)
+                }
+                if (isOsc3FmSource) {
+                    // Basic Shapes: SIN / TRI / SAW / SQR en frames 0 / 85 / 170 / 255.
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        listOf("SIN", "TRI", "SAW", "SQR").forEachIndexed { index, label ->
+                            val frame = listOf(0f, 85f, 170f, 255f)[index]
+                            Chip(
+                                label,
+                                kotlin.math.abs(s.f("osc_3_wave_frame", 0f) - frame) < 5f,
+                                VC.gold,
+                                size = 6f,
+                                padH = 2.dp,
+                                padV = 3.dp,
+                            ) { s.setF("osc_3_wave_frame", frame) }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(1.dp),
+                    ) {
+                        listOf(-24, -12, 0, 12, 24).forEach { octave ->
+                            val label = if (octave > 0) "+$octave" else octave.toString()
+                            Chip(
+                                label,
+                                s.f("osc_3_transpose", 0f).roundToInt() == octave,
+                                VC.gold,
+                                size = 6f,
+                                padH = 2.dp,
+                                padV = 3.dp,
+                            ) { s.setF("osc_3_transpose", octave.toFloat()) }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(4.dp))
                 val amt = s.f(k("distortion_amount"), 0.5f)
@@ -2069,6 +2113,7 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                     val destinationInputs = if (n == 1) listOf(
                         Triple("O1", "osc_1_destination", 0),
                         Triple("O2", "osc_2_destination", 0),
+                        Triple("O3", "osc_3_destination", 0),
                         Triple("SMP", "sample_destination", 0),
                     ) else emptyList()
                     destinationInputs.forEach { (label, key, filterDestination) ->
