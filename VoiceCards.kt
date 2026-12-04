@@ -1875,7 +1875,15 @@ fun OscillatorSection(n: Int) {
                 Spacer(Modifier.height(4.dp))
                 val amt = s.f(k("distortion_amount"), 0f)
                 VitalKnob(
-                    "AMT", amt, { s.setF(k("distortion_amount"), it) },
+                    "AMT", amt, {
+                        val engineVal = when (distortionType) {
+                            8 -> kotlin.math.min(1f, 1.5f * it)
+                            7, 9 -> it.pow(0.8f)
+                            1 -> kotlin.math.min(1f, 1.3f * it)
+                            else -> it
+                        }
+                        s.setF(k("distortion_amount"), it, engineVal)
+                    },
                     size = 28.dp, color = VC.gold, modDestination = k("distortion_amount"),
                     valueText = percentLabel(amt),
                 )
