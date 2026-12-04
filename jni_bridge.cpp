@@ -238,6 +238,14 @@ public:
         _setRaw("equalizer_on",    0.0f);
         _setRaw("pitch_bend_range", 2.0f);
 
+        // Anti-click & linear envelope defaults (Serum 2 / mapping.py lines 44-48 & 691)
+        _setRaw("env_1_attack",        0.26591f);
+        _setRaw("env_1_attack_power",  3.0f);
+        _setRaw("env_1_decay_power",   2.0f);
+        _setRaw("env_1_release_power", 2.0f);
+        _setRaw("env_2_attack",        0.26591f);
+        _setRaw("env_3_attack",        0.26591f);
+
         loadDefaultWavetables();
 
         // Apply the default "oversampling" control (2x) like the desktop build does.
