@@ -132,6 +132,9 @@ object NoopSynthEngine : SynthEngine
 /** Cantidad de LFOs de Vital (vital::kNumLfos). */
 private const val LFO_ROUTE_COUNT = 8
 
+/** Máximo crudo del parámetro "volume" de Vital. */
+private const val VOLUME_MAX = 7399.4404f
+
 /** Destinos de los chips de objetivo del LFO (mismo orden que lfoTargetNames en VoiceCards.kt). */
 private val lfoTargetDestinations = listOf(
     "filter_1_cutoff", "filter_2_cutoff",
@@ -167,20 +170,26 @@ class WrapperSynthEngine(
             setLfoAmount(amountMatch.groupValues[1].toInt() - 1, value)
             return
         }
-        wrapper.setParameter(name, value)
+        // osc_N_waveform no existe en Vital: 0 SAW · 1 SIN · 2 TRI · 3 SQ se generan en Kotlin (mismo orden que
+        // waveNames de VoiceCards) y 4 es la tabla "Basic Shapes" (EmbeddedWt.fallbackWaveform).
         if (name == "osc_1_waveform" || name == "osc_2_waveform" || name == "osc_3_waveform") {
-            val oscIndex = name.removePrefix("osc_").substringBefore('_').toInt()
-            val wtName = when (value.roundToInt()) {
-                0 -> "Init Saw"
-                1 -> "Pure Sine"
-                2 -> "Basic Shapes"
-                3 -> "PWM Square"
-                else -> null
+            val oscIndex = name.removePrefix("osc_").substringBefore('_').toInt() - 1
+            val shape = value.roundToInt()
+            if (shape in 0..3) {
+                wrapper.loadBasicShape(oscIndex, shape)
+            } else if (shape == 4) {
+                Thread { wrapper.loadWavetable(oscIndex, "Basic Shapes") }.start()
             }
-            if (wtName != null) wrapper.loadWavetable(oscIndex - 1, wtName)
+            return
         }
+        // "volume" en Vital es crudo 0…7399.44 con escala cuadrática (default 0.8601² × máx).
+        val raw = if (name == "volume") value.coerceIn(0f, 1f).let { it * it * VOLUME_MAX } else value
+        wrapper.setParameter(name, raw)
     }
-    override fun getParam(name: String): Float = wrapper.getParameter(name)
+    override fun getParam(name: String): Float {
+        val raw = wrapper.getParameter(name)
+        return if (name == "volume") kotlin.math.sqrt(raw.coerceAtLeast(0f) / VOLUME_MAX) else raw
+    }
 
     override fun noteOn(note: Int, velocity: Float) = wrapper.noteOn(note, velocity)
     override fun noteOff(note: Int) = wrapper.noteOff(note)
@@ -199,6 +208,12 @@ class WrapperSynthEngine(
     }
 
     override fun resetToInit() {
+        // Olvidar las rutas rápidas de LFO: si no, mover AMT tras INIT reconecta la ruta vieja.
+        for (index in 0 until LFO_ROUTE_COUNT) {
+            lfoTargetDest[index]?.let { wrapper.disconnectModulation("lfo_${index + 1}", it) }
+            lfoTargetDest[index] = null
+            lfoAmount[index] = if (index == 0) 0.3f else 0f
+        }
         wrapper.loadFactoryPreset(0)
     }
 

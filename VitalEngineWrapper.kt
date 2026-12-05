@@ -2,8 +2,12 @@ package com.vitalsynth
 
 import android.content.Context
 import android.os.ParcelFileDescriptor
+import android.util.Base64
 import android.util.Log
+import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Los métodos JNI de jni_bridge.cpp se llaman Java_com_vitalsynth_VitalEngineWrapper_<nombre>,
@@ -21,6 +25,8 @@ class VitalEngineWrapper {
         const val TAG = "VitalEngine"
         const val LIB = "vital_jni"
         const val CH = 1
+        const val WT_SIZE = 2048        // vital::WaveFrame::kWaveformSize
+        const val WT_MAX_FRAMES = 256   // vital::kNumOscillatorWaveFrames
     }
 
     /** true recién DESPUÉS de terminar startAudio(). Ningún native se llama antes. */
@@ -161,21 +167,47 @@ class VitalEngineWrapper {
         setParameter("oversampling", index.toFloat())
     }
 
-    /** Lee <name>[.vitaltable] de filesDir/Wavetables o assets/Wavetables y lo carga en el oscilador. */
+    /**
+     * Lee <name>[.vitaltable] de filesDir/Wavetables o assets/Wavetables y lo carga en el oscilador.
+     * loadWavetableFromJSON (JNI) solo entiende componentes "audio_file"; las tablas normales de Vital
+     * (keyframes con "wave_data") se parsean acá y se empujan con loadWavetableFromSamples.
+     */
     fun loadWavetable(oscIndex: Int, name: String): Boolean {
         if (!isReady) return false
         return try {
             val bytes = readWavetableBytes(name) ?: return false
-            loadWavetableFromJSON(bytes, oscIndex)
+            if (loadWavetableFromJSON(bytes, oscIndex)) return true
+            val flat = parseKeyframeTable(bytes) ?: return false
+            loadWavetableFromSamples(flat, 44100, oscIndex)
         } catch (e: Throwable) {
             Log.e(TAG, "loadWavetable($oscIndex, $name) falló", e)
             false
         }
     }
 
+    /** Forma base de un ciclo: 0 SAW · 1 SIN · 2 TRI · 3 SQ (mismo orden que waveNames de VoiceCards). */
+    fun loadBasicShape(oscIndex: Int, shape: Int): Boolean {
+        if (!isReady || shape !in 0..3) return false
+        val cycle = FloatArray(WT_SIZE) { i ->
+            val p = i / WT_SIZE.toFloat()
+            when (shape) {
+                0 -> p * 2f - 1f
+                1 -> kotlin.math.sin(p * 2f * Math.PI.toFloat())
+                2 -> if (p < 0.5f) p * 4f - 1f else 3f - p * 4f
+                else -> if (p < 0.5f) 1f else -1f
+            }
+        }
+        return try {
+            loadWavetableFromSamples(cycle, 44100, oscIndex)
+        } catch (e: Throwable) {
+            Log.e(TAG, "loadBasicShape($oscIndex, $shape) falló", e)
+            false
+        }
+    }
+
     fun loadFactoryPreset(index: Int): Boolean {
         if (!isReady) return false
-        loadDefaultWavetables()
+        resetToInit()
         return true
     }
 
@@ -206,6 +238,70 @@ class VitalEngineWrapper {
 
     // ───────────────────────── Helpers ─────────────────────────
 
+    /**
+     * groups[].components[].keyframes[] = {position 0…255, wave_data = base64 float32 LE}. Interpola
+     * linealmente entre keyframes hasta la última posición (igual que parseVitalTable de VoiceCards).
+     */
+    private fun parseKeyframeTable(bytes: ByteArray): FloatArray? {
+        val root = JSONObject(String(bytes, Charsets.UTF_8))
+        val groups = root.optJSONArray("groups") ?: return null
+        val keys = ArrayList<Pair<Int, FloatArray>>()
+        loop@ for (g in 0 until groups.length()) {
+            val comps = groups.optJSONObject(g)?.optJSONArray("components") ?: continue
+            for (c in 0 until comps.length()) {
+                val kfs = comps.optJSONObject(c)?.optJSONArray("keyframes") ?: continue
+                for (i in 0 until kfs.length()) {
+                    val kf = kfs.optJSONObject(i) ?: continue
+                    val b64 = kf.optString("wave_data", "")
+                    if (b64.isEmpty()) continue
+                    val raw = Base64.decode(b64, Base64.DEFAULT)
+                    val n = raw.size / 4
+                    if (n < 2) continue
+                    val cycle = FloatArray(n)
+                    ByteBuffer.wrap(raw, 0, n * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(cycle)
+                    keys += Math.round(kf.optDouble("position", 0.0)).toInt() to resampleCycle(cycle)
+                }
+                if (keys.isNotEmpty()) break@loop
+            }
+        }
+        if (keys.isEmpty()) return null
+        keys.sortBy { it.first }
+        val total = if (keys.size == 1) 1 else (keys.last().first + 1).coerceIn(2, WT_MAX_FRAMES)
+        val flat = FloatArray(total * WT_SIZE)
+        for (f in 0 until total) {
+            val out = f * WT_SIZE
+            val first = keys.first()
+            val last = keys.last()
+            when {
+                f <= first.first -> System.arraycopy(first.second, 0, flat, out, WT_SIZE)
+                f >= last.first -> System.arraycopy(last.second, 0, flat, out, WT_SIZE)
+                else -> {
+                    var j = 0
+                    while (j < keys.size - 2 && keys[j + 1].first <= f) j++
+                    val (p0, a) = keys[j]
+                    val (p1, b) = keys[j + 1]
+                    val t = (f - p0).toFloat() / maxOf(1, p1 - p0)
+                    for (x in 0 until WT_SIZE) flat[out + x] = a[x] * (1f - t) + b[x] * t
+                }
+            }
+        }
+        return flat
+    }
+
+    private fun resampleCycle(src: FloatArray): FloatArray {
+        if (src.size == WT_SIZE) return src
+        val out = FloatArray(WT_SIZE)
+        val last = src.size - 1
+        for (i in 0 until WT_SIZE) {
+            val p = i.toFloat() * last / (WT_SIZE - 1)
+            val i0 = p.toInt().coerceIn(0, last)
+            val i1 = minOf(i0 + 1, last)
+            val fr = p - i0
+            out[i] = src[i0] * (1f - fr) + src[i1] * fr
+        }
+        return out
+    }
+
     private fun readWavetableBytes(name: String): ByteArray? {
         val ctx = appContext ?: return null
         val bases = linkedSetOf(name, name.replace(' ', '_'))
@@ -225,7 +321,7 @@ class VitalEngineWrapper {
         return null
     }
 
-    // ───────────────────────── JNI: las 20 funciones exactas de jni_bridge.cpp ─────────────────────────
+    // ───────────────────────── JNI: funciones de jni_bridge.cpp que usa esta clase ─────────────────────────
 
     private external fun create(sampleRate: Double)
     private external fun destroy()
@@ -238,8 +334,10 @@ class VitalEngineWrapper {
     private external fun setModWheel(value: Float, channel: Int)
     private external fun setParameter(name: String, value: Float)
     private external fun getParameter(name: String): Float
+    private external fun resetToInit()
     private external fun loadDefaultWavetables()
     private external fun loadWavetableFromJSON(json: ByteArray, osc: Int): Boolean
+    private external fun loadWavetableFromSamples(samples: FloatArray, sampleRate: Int, osc: Int): Boolean
     private external fun initLfoShape(lfo: Int, shape: Int): Boolean
     private external fun connectModulation(source: String, dest: String, amount: Float): Boolean
     private external fun setModulationAmount(amount: Float, source: String, dest: String)
