@@ -519,7 +519,8 @@ private class WtEditor(
         if (dirty) applyCurrent(commit = false)
         frameIndex = clamped
         reloadCurrentFrame()
-        synth.setF(frameParam, if (numFrames > 1) clamped / (numFrames - 1f) else 0f)
+        val position = if (numFrames > 1) clamped / (numFrames - 1f) else 0f
+        synth.setF(frameParam, position, waveFrameRaw(position))
         dirty = false
     }
 

@@ -712,14 +712,15 @@ private fun MxAmountSlider(amount: Float, onChange: (Float) -> Unit, onEnd: () -
 //  ADVANCED
 // ═════════════════════════════════════════════════════════════════════
 
-private class AdvSpec(val name: String, val lo: Float, val hi: Float, val def: Float)
+/** [lo]…[hi] = rango lineal UI 0..1 → motor; [cap] = tope del valor crudo (wave_frame llega a 255 como en mapping.py). */
+private class AdvSpec(val name: String, val lo: Float, val hi: Float, val def: Float, val cap: Float = hi)
 
 private val ADV_SPECS: Map<String, AdvSpec> = buildList {
     for (n in 1..3) {
         fun k(s: String) = "osc_${n}_$s"
-        add(AdvSpec(k("wave_frame"), 0f, 1f, 0f))
+        add(AdvSpec(k("wave_frame"), 0f, 256f, 0f, 255f))
         add(AdvSpec(k("spectral_morph_amount"), 0f, 1f, 0.5f))
-        add(AdvSpec(k("unison_detune"), 0f, 1f, 0.25f))
+        add(AdvSpec(k("unison_detune"), 0f, 10f, 0.25f))
         add(AdvSpec(k("stereo_spread"), 0f, 1f, 1f))
         add(AdvSpec(k("phase"), 0f, 1f, 0.5f))
         add(AdvSpec(k("random_phase"), 0f, 1f, 1f))
@@ -779,7 +780,7 @@ private fun AdvKnob(
         value = ui,
         onValueChange = { v ->
             val c = v.coerceIn(0f, 1f)
-            synth.setF(param, c, spec.lo + c * (spec.hi - spec.lo))
+            synth.setF(param, c, (spec.lo + c * (spec.hi - spec.lo)).coerceAtMost(spec.cap))
         },
         size = size,
         color = color,

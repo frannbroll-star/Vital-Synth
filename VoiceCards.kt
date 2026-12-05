@@ -111,8 +111,11 @@ import kotlin.math.sin
  *    · Nombres = parámetros de Vital (osc_1_level, filter_1_cutoff, env_1_attack…).
  *    · Valor 0..1 normalizado, SALVO estos que se envían ya convertidos
  *      (igual que hace VitalAUViewModel en iOS):
- *        - filter_N_cutoff        → nota MIDI 15.51318 … 136
+ *        - filter_N_cutoff        → nota MIDI 8 … 136 (CUTOFF_MIN/MAX_NOTE de filter_map.py)
  *        - filter_N_keytrack      → -1 … 1
+ *        - filter_N_blend         → 0 … 2   (knob × 2; el JNI escribe el valor crudo de Vital)
+ *        - osc_N_wave_frame       → 0 … 255 (knob × 256, como WTPos × 256 de mapping.py)
+ *        - osc_N_unison_detune    → 0 … 10  (knob × 10, como 10 × UniDet de mapping.py)
  *        - env_N_attack/decay/release → raw 0 … 2.37842 (tiempo = raw^4 s)
  *        - env_N_hold             → raw 0 … 1.41421
  *        - env_N_*_power          → -20 … 20 (env_power de mapping.py)
@@ -182,6 +185,12 @@ private fun warpAmountCurve(distType: Int, uiVal: Float): Float {
         else -> a                             // same
     }
 }
+
+/** wave_frame crudo de Vital (0…255): mapping.py usa WTPos × 256 y Vital lo limita a 255. */
+internal fun waveFrameRaw(ui: Float): Float = (ui * 256f).coerceIn(0f, 255f)
+
+/** unison_detune crudo de Vital (0…10): mapping.py usa 10 × UniDet. */
+private fun unisonDetuneRaw(ui: Float): Float = ui.coerceIn(0f, 1f) * 10f
 
 /** En OSC 3 el tipo 8 es FM <- OSC 2, así que usa la misma curva que el tipo 7. */
 private fun curveDistType(osc: Int, distType: Int): Int = if (osc == 3 && distType == 8) 7 else distType
@@ -1767,7 +1776,7 @@ fun OscillatorSection(n: Int) {
                         modifier = Modifier.weight(1f).fillMaxHeight().alpha(if (isOn) 1f else 0.4f),
                     )
                     VitalKnob(
-                        "WT POS", s.f(k("wave_frame"), 0f), { s.setF(k("wave_frame"), it) },
+                        "WT POS", s.f(k("wave_frame"), 0f), { s.setF(k("wave_frame"), it, waveFrameRaw(it)) },
                         size = 26.dp, color = VC.modTeal, modDestination = k("wave_frame"),
                     )
                 }
@@ -1811,7 +1820,7 @@ fun OscillatorSection(n: Int) {
                 ) {
                     val det = s.f(k("unison_detune"), 0.25f)
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        VitalKnob("DETUNE", det, { s.setF(k("unison_detune"), it) }, size = 42.dp, modDestination = k("unison_detune"))
+                        VitalKnob("DETUNE", det, { s.setF(k("unison_detune"), it, unisonDetuneRaw(it)) }, size = 42.dp, modDestination = k("unison_detune"))
                         Txt(percentLabel(det), 8f, VC.accent, mono = true)
                     }
                     val bl = s.f(k("unison_blend"), 0.8f)
@@ -1830,7 +1839,7 @@ fun OscillatorSection(n: Int) {
                 VitalKnob("PHASE", s.f(k("phase"), 0.5f), { s.setF(k("phase"), it) }, size = 48.dp, modDestination = k("phase"))
                 Spacer(Modifier.weight(1f))
                 if (n == 3) {
-                    val direct = s.b("osc_3_direct_out")
+                    val direct = s.i("osc_3_destination", 0) == 4
                     Txt(
                         "DIRECT OUT", 8f,
                         if (direct) Color.Black else VC.labelText,
@@ -1841,7 +1850,7 @@ fun OscillatorSection(n: Int) {
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(3.dp))
                             .background(if (direct) VC.accent else VC.widgetBg)
-                            .tap { s.setB("osc_3_direct_out", !direct) }
+                            .tap { s.setI("osc_3_destination", if (direct) 0 else 4) }
                             .padding(vertical = 6.dp),
                     )
                 }
@@ -1875,7 +1884,7 @@ fun OscillatorSection(n: Int) {
                     }
                 }
                 if (isOsc3FmSource) {
-                    // Basic Shapes: SIN / TRI / SAW / SQR en frames 0 / 85 / 170 / 255 (wave_frame normalizado = frame / 256, como mapping.py).
+                    // Basic Shapes: SIN / TRI / SAW / SQR en frames 0 / 85 / 170 / 255 (en pantalla frame / 256; al motor frame crudo, como mapping.py).
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(1.dp),
@@ -1889,7 +1898,7 @@ fun OscillatorSection(n: Int) {
                                 size = 6f,
                                 padH = 2.dp,
                                 padV = 3.dp,
-                            ) { s.setF("osc_3_wave_frame", frame / 256f) }
+                            ) { s.setF("osc_3_wave_frame", frame / 256f, waveFrameRaw(frame / 256f)) }
                         }
                     }
                     Row(
@@ -2036,17 +2045,47 @@ fun SampleSection() {
 
 // ───────────────────────── Filter section ─────────────────────────
 
-enum class FilterSlope(val title: String, val style: Int, val presetBlend: Float, val cutoffOffset: Float) {
-    LOW6("Low 6", 0, 0.35f, 0f),
+/**
+ * Tipos de filtro de voz de filter_map.py expresables con (modelo, estilo, blend):
+ * Low/High/Band/Peak/Notch y MG Low (escalera). [presetBlend] va en pantalla 0…1 (blend de Vital 0…2 / 2); al motor se envía × 2.
+ * [model] = -1 conserva el modelo elegido en los chips; filter_map.py no aplica ningún offset de cutoff
+ * por pendiente, por eso [cutoffOffset] vale 0 en todos. Los 6 primeros conservan su orden (slope_ui).
+ */
+enum class FilterSlope(
+    val title: String, val style: Int, val presetBlend: Float, val cutoffOffset: Float, val model: Int = -1,
+) {
+    LOW6("Low 6", 0, 0f, 0f),
     LOW12("Low 12", 0, 0f, 0f),
-    LOW18("Low 18", 1, 0f, 2.5f),
+    LOW18("Low 18", 1, 0f, 0f),
     LOW24("Low 24", 1, 0f, 0f),
-    NOTCH("Notch", 2, 1f, 0f),
-    BAND("Band", 4, 0f, 0f),
+    NOTCH("Notch", 2, 0.5f, 0f),
+    BAND("Band", 0, 0.5f, 0f),
+    BAND24("Band 24", 1, 0.5f, 0f),
+    HIGH6("High 6", 0, 1f, 0f),
+    HIGH12("High 12", 0, 1f, 0f),
+    HIGH18("High 18", 1, 1f, 0f),
+    HIGH24("High 24", 1, 1f, 0f),
+    PEAK("Peak", 4, 0.5f, 0f),
+    MG_LOW6("MG Low 6", 0, 0f, 0f, 2),
+    MG_LOW12("MG Low 12", 0, 0f, 0f, 2),
+    MG_LOW18("MG Low 18", 1, 0f, 0f, 2),
+    MG_LOW24("MG Low 24", 1, 0f, 0f, 2),
 }
 
-private const val CUTOFF_MIN_NOTE = 15.51318f
+private const val CUTOFF_MIN_NOTE = 8.0f
+private const val FILTER_BLEND_RAW_MAX = 2f
 private const val CUTOFF_MAX_NOTE = 136.0f
+
+/** [FilterSlope.presetBlend] (0…1 en pantalla) → blend crudo de Vital (0…2). */
+private fun filterBlendRaw(ui: Float): Float = ui.coerceIn(0f, 1f) * FILTER_BLEND_RAW_MAX
+
+/** Estilos por modelo (STYLE_COUNTS de filter_map.py): Diode/Formant/Phaser 2, Comb 6, resto 5. */
+private fun maxFilterStyle(model: Int): Int = when (model) {
+    4, 5, 7 -> 1
+    6 -> 5
+    else -> 4
+}
+
 private val filterModelNames = listOf("ANL", "DIR", "LAD", "DIG", "DIO", "FMT", "CMB", "PHS")
 
 /** Serum cutoff: logarithmic 8 Hz..22.05 kHz, then converted to Vital's MIDI-note unit. */
@@ -2081,9 +2120,11 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
     val slope = FilterSlope.values()[s.i(k("slope_ui"), FilterSlope.LOW12.ordinal).coerceIn(0, FilterSlope.values().size - 1)]
 
     fun selectSlope(item: FilterSlope) {
+        val targetModel = if (item.model >= 0) item.model else s.i(k("model"), 0)
         s.setUi(k("slope_ui"), item.ordinal.toFloat())
-        s.setI(k("style"), item.style)
-        s.setF(k("blend"), item.presetBlend)
+        if (item.model >= 0) s.setI(k("model"), item.model)
+        s.setI(k("style"), min(item.style, maxFilterStyle(targetModel)))
+        s.setF(k("blend"), item.presetBlend, filterBlendRaw(item.presetBlend))
         s.engine.setParam(k("cutoff"), engineCutoff(s.f(k("cutoff"), 0.75f), item))
     }
 
@@ -2102,7 +2143,11 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     filterModelNames.forEachIndexed { idx, name ->
-                        Chip(name, model == idx, VC.gold, size = 7f, padH = 4.dp, padV = 3.dp) { s.setI(k("model"), idx) }
+                        Chip(name, model == idx, VC.gold, size = 7f, padH = 4.dp, padV = 3.dp) {
+                            s.setI(k("model"), idx)
+                            val cap = maxFilterStyle(idx)
+                            if (s.i(k("style"), 0) > cap) s.setI(k("style"), cap)
+                        }
                     }
                 }
             }
@@ -2145,7 +2190,7 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                     }
                     FilterKnob("RES", res, percentLabel(res), k("resonance")) { s.setF(k("resonance"), it) }
                     FilterKnob("DRIVE", drive, percentLabel(drive), k("drive")) { s.setF(k("drive"), it, it * 20f) }
-                    FilterKnob("BLEND", blend, percentLabel(blend), k("blend")) { s.setF(k("blend"), it) }
+                    FilterKnob("BLEND", blend, percentLabel(blend), k("blend")) { s.setF(k("blend"), it, filterBlendRaw(it)) }
                     FilterKnob("MIX", mix, percentLabel(mix), k("mix")) { s.setF(k("mix"), it) }
                     FilterKnob("KEYTRK", keytrack, percentLabel(keytrack * 2f - 1f), k("keytrack")) {
                         s.setF(k("keytrack"), it, it * 2f - 1f)
@@ -2466,7 +2511,7 @@ private fun LfoPanel() {
     val n = tab + 1
     fun k(suffix: String) = "lfo_${n}_$suffix"
     val shape = s.i(k("shape_ui"), 1)
-    val smooth = s.b(k("smooth"))
+    val smooth = s.b(k("smooth_mode"))
     val rate = s.f(k("frequency"), 0.45f)
     val sync = s.i(k("sync"), 1)
     val tempo = s.i(k("tempo"), 7)
@@ -2499,7 +2544,7 @@ private fun LfoPanel() {
                         }
                     }
                     Chip("SMOOTH", smooth, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
-                        s.setB(k("smooth"), !smooth)
+                        s.setB(k("smooth_mode"), !smooth)
                     }
                 }
 

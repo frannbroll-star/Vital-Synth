@@ -129,6 +129,17 @@ fun proceduralWavetable(shape: Int, points: Int = 256): FloatArray = FloatArray(
 
 object NoopSynthEngine : SynthEngine
 
+/** Cantidad de LFOs de Vital (vital::kNumLfos). */
+private const val LFO_ROUTE_COUNT = 8
+
+/** Destinos de los chips de objetivo del LFO (mismo orden que lfoTargetNames en VoiceCards.kt). */
+private val lfoTargetDestinations = listOf(
+    "filter_1_cutoff", "filter_2_cutoff",
+    "osc_1_level", "osc_2_level", "osc_3_level",
+    "osc_1_wave_frame", "osc_2_wave_frame", "osc_3_wave_frame",
+    "volume", "reverb_dry_wet", "delay_dry_wet",
+)
+
 object SynthHost {
     @Volatile
     var engine: SynthEngine = NoopSynthEngine
@@ -144,7 +155,18 @@ class WrapperSynthEngine(
     private val appContext = context.applicationContext
     private var recordingUri: Uri? = null
 
+    /** Destino activo y monto de la ruta rápida de cada LFO (chips de objetivo + knob AMT). */
+    private val lfoTargetDest = arrayOfNulls<String>(LFO_ROUTE_COUNT)
+    private val lfoAmount = FloatArray(LFO_ROUTE_COUNT) { if (it == 0) 0.3f else 0f }
+    private val lfoAmountRegex = Regex("lfo_([1-8])_amount")
+
     override fun setParam(name: String, value: Float) {
+        // lfo_N_amount no es un parámetro de Vital: es el monto de la ruta LFO N → objetivo elegido.
+        val amountMatch = lfoAmountRegex.matchEntire(name)
+        if (amountMatch != null) {
+            setLfoAmount(amountMatch.groupValues[1].toInt() - 1, value)
+            return
+        }
         wrapper.setParameter(name, value)
         if (name == "osc_1_waveform" || name == "osc_2_waveform" || name == "osc_3_waveform") {
             val oscIndex = name.removePrefix("osc_").substringBefore('_').toInt()
@@ -163,7 +185,8 @@ class WrapperSynthEngine(
     override fun noteOn(note: Int, velocity: Float) = wrapper.noteOn(note, velocity)
     override fun noteOff(note: Int) = wrapper.noteOff(note)
     override fun allNotesOff() = wrapper.allNotesOff()
-    override fun pitchBend(value: Float) = wrapper.setPitchWheel(value)
+    /** La UI manda 0..1 (centro 0.5); Vital espera -1…1 (centro 0). */
+    override fun pitchBend(value: Float) = wrapper.setPitchWheel(value.coerceIn(0f, 1f) * 2f - 1f)
     override fun modWheel(value: Float) = wrapper.setModWheel(value)
 
     override fun setModulation(source: String, destination: String, amount: Float) {
@@ -177,6 +200,30 @@ class WrapperSynthEngine(
 
     override fun resetToInit() {
         wrapper.loadFactoryPreset(0)
+    }
+
+    /** Códigos de forma = initLfoShape del JNI: 1 TRI · 2 SQ · 3 SIN · 4 SAW (índice de LFO 0-based). */
+    override fun setLfoShape(index: Int, shape: Int) {
+        wrapper.initLfoShape(index, shape)
+    }
+
+    /** Conecta lfo_(index+1) al destino elegido con el monto de AMT; desconecta el destino anterior. */
+    override fun setLfoTarget(index: Int, target: Int) {
+        if (index !in 0 until LFO_ROUTE_COUNT) return
+        val dest = lfoTargetDestinations.getOrNull(target) ?: return
+        val source = "lfo_${index + 1}"
+        val previous = lfoTargetDest[index]
+        if (previous != null && previous != dest) setModulation(source, previous, 0f)
+        lfoTargetDest[index] = dest
+        setModulation(source, dest, lfoAmount[index])
+    }
+
+    private fun setLfoAmount(index: Int, amount: Float) {
+        if (index !in 0 until LFO_ROUTE_COUNT) return
+        val clamped = amount.coerceIn(0f, 1f)
+        lfoAmount[index] = clamped
+        val dest = lfoTargetDest[index] ?: return
+        setModulation("lfo_${index + 1}", dest, clamped)
     }
 
     override fun getWavetableThumbnail(oscIndex: Int, shape: Int): FloatArray = proceduralWavetable(shape)
