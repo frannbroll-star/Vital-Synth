@@ -40,6 +40,10 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <cstdlib>
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 #define LOG_TAG "VitalJNI"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -50,6 +54,32 @@ static constexpr int kPolySize = vital::poly_float::kSize;
 static constexpr int kDisplaySamples = 256;  // samples per display frame
 
 using FrameList = std::vector<std::vector<float>>;
+
+/// Flush-to-zero mientras dura el DSP: las colas de filtros/envolventes generan
+/// denormales que disparan el consumo de CPU.
+class ScopedNoDenormals {
+public:
+#if defined(__aarch64__)
+    ScopedNoDenormals() {
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(saved_));
+        const uint64_t flushed = saved_ | (1ull << 24);
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(flushed));
+    }
+    ~ScopedNoDenormals() { __asm__ __volatile__("msr fpcr, %0" : : "r"(saved_)); }
+private:
+    uint64_t saved_ = 0;
+#elif defined(__SSE__)
+    ScopedNoDenormals() : saved_(_mm_getcsr()) { _mm_setcsr(saved_ | 0x8040u); }
+    ~ScopedNoDenormals() { _mm_setcsr(saved_); }
+private:
+    unsigned int saved_;
+#else
+    ScopedNoDenormals() {}
+#endif
+};
+
+/// Canal MIDI 1..16 (Kotlin) -> 0..15 (motor).
+static int vitalChannel(int channel) { return std::max(0, std::min(15, channel - 1)); }
 
 /// Capture display frames from raw float samples (256 pts per kWaveformSize block).
 static FrameList vitalCaptureDisplayFrames(const float *samples, int count) {
@@ -107,7 +137,7 @@ static const char *vitalTuneParamName(int oscIndex) {
 /// Single point of contact with vital::Sample's loading API.
 static bool vitalLoadSampleIntoEngine(vital::SoundEngine *engine,
                                       const float *samples, int count,
-                                      int sourceSampleRate, int playbackSampleRate) {
+                                      int sourceSampleRate) {
     vital::Sample *sample = engine->getSample();
     if (!sample) return false;
     sample->loadSample(samples, count, sourceSampleRate);
@@ -194,6 +224,9 @@ public:
     Tuning              _tuning;
     vital::control_map  _controls;
     std::mutex          _lock;
+    // Serializa las ediciones de wavetables entre hilos de control. El hilo de
+    // audio nunca lo toma. Orden de adquisición: _editLock -> _lock.
+    std::mutex          _editLock;
     int                 _sampleRate = 48000;
     // Active modulation connections: (source, destination) → ModulationConnection*
     std::map<std::pair<std::string, std::string>, vital::ModulationConnection *> _modConnections;
@@ -211,6 +244,27 @@ public:
         // Build parameter map once
         _controls = _engine->getControls();
 
+        _applyInitSettings();
+
+        loadDefaultWavetables();
+
+        // Apply the default "oversampling" control (2x) like the desktop build does.
+        _engine->checkOversampling();
+    }
+
+    ~VitalCore() {
+        delete _engine;
+    }
+
+    // ─── Private helper ──────────────────────────────────────────────────────
+    void _setRaw(const char *name, float v) {
+        auto it = _controls.find(std::string(name));
+        if (it != _controls.end())
+            it->second->set(vital::poly_float(v));
+    }
+
+    /// Ajustes propios del patch Init (arranque y botón INIT).
+    void _applyInitSettings() {
         // Enable filter 1 (defaults to off)
         _setRaw("filter_1_on", 1.0f);
 
@@ -246,26 +300,55 @@ public:
         _setRaw("env_2_attack",        0.26591f);
         _setRaw("env_3_attack",        0.26591f);
 
+        // Estado inicial que dibuja VoiceCards.kt (FilterSection / OscillatorSection). El motor no lo
+        // sembraba: arrancaba (y tras INIT quedaba) con los defaults de Vital mientras los knobs
+        // mostraban otra cosa. Cutoff 0.75 → nota MIDI 102.48 (8 Hz…22.05 kHz log), res 10 %,
+        // detune 0.25 × 10 y warp AMT 0 (mapping.py: 10 × UniDet, warp "Off" = 0).
+        for (int f = 1; f <= 2; ++f) {
+            const std::string p = "filter_" + std::to_string(f) + "_";
+            _setRaw((p + "cutoff").c_str(),    102.48f);
+            _setRaw((p + "resonance").c_str(), 0.10f);
+        }
+        for (int o = 1; o <= 3; ++o) {
+            const std::string p = "osc_" + std::to_string(o) + "_";
+            _setRaw((p + "unison_detune").c_str(),     2.5f);
+            _setRaw((p + "distortion_amount").c_str(), 0.0f);
+        }
+    }
+
+    /// Devuelve el motor al estado de arranque: sin modulaciones, parámetros por
+    /// defecto, LFOs y wavetables iniciales (como SynthBase::initEngine).
+    void resetToInit() {
+        {
+            std::lock_guard<std::mutex> lock(_lock);
+            _engine->allSoundsOff();
+            while (!_modConnections.empty()) {
+                const auto key = _modConnections.begin()->first;
+                _disconnectLocked(key.first, key.second);
+            }
+            for (auto &control : _controls) {
+                const float value = (float)vital::Parameters::getDetails(control.first).default_value;
+                control.second->set(vital::poly_float(value));
+            }
+            for (int i = 0; i < vital::kNumLfos; ++i) {
+                if (LineGenerator *src = _lfoSource(i)) {
+                    src->initTriangle();
+                    src->render();
+                }
+            }
+            _applyInitSettings();
+            _engine->checkOversampling();
+        }
         loadDefaultWavetables();
-
-        // Apply the default "oversampling" control (2x) like the desktop build does.
-        _engine->checkOversampling();
-    }
-
-    ~VitalCore() {
-        delete _engine;
-    }
-
-    // ─── Private helper ──────────────────────────────────────────────────────
-    void _setRaw(const char *name, float v) {
-        auto it = _controls.find(std::string(name));
-        if (it != _controls.end())
-            it->second->set(vital::poly_float(v));
+        std::lock_guard<std::mutex> edit(_editLock);
+        for (auto &frames : _displayFrames)
+            frames.clear();
     }
 
     // ─── Public API ──────────────────────────────────────────────────────────
 
     void loadDefaultWavetables() {
+        std::lock_guard<std::mutex> edit(_editLock);
         const vital::PredefinedWaveFrames::Shape shapes[3] = {
             vital::PredefinedWaveFrames::kSaw,
             vital::PredefinedWaveFrames::kSaw,
@@ -276,6 +359,7 @@ public:
             if (!wt) continue;
             const vital::WaveFrame *frame =
                 vital::PredefinedWaveFrames::getWaveFrame(shapes[i]);
+            wt->setNumFrames(1);
             wt->loadWaveFrame(frame);
             wt->setName("Init");
             wt->postProcess(1.0f);
@@ -288,17 +372,18 @@ public:
     /// la primera tecla suene.
     void warmUp() {
         std::lock_guard<std::mutex> lock(_lock);
+        const ScopedNoDenormals noDenormals;
         _engine->process(64);
     }
 
     void noteOn(int note, float velocity, int channel) {
         std::lock_guard<std::mutex> lock(_lock);
-        _engine->noteOn(note, velocity, 0, channel - 1);
+        _engine->noteOn(note, velocity, 0, vitalChannel(channel));
     }
 
     void noteOff(int note, float lift, int channel) {
         std::lock_guard<std::mutex> lock(_lock);
-        _engine->noteOff(note, lift, 0, channel - 1);
+        _engine->noteOff(note, lift, 0, vitalChannel(channel));
     }
 
     void allNotesOff() {
@@ -309,22 +394,29 @@ public:
 
     void setPitchWheel(float value, int channel) {
         std::lock_guard<std::mutex> lock(_lock);
-        _engine->setPitchWheel(value, channel - 1);
+        _engine->setPitchWheel(value, vitalChannel(channel));
     }
 
-    void setModWheel(float value, int channel) {
+    void setModWheel(float value, int /*channel*/) {
         std::lock_guard<std::mutex> lock(_lock);
         _engine->setModWheelAllChannels(value);
     }
 
     void render(float *left, float *right, int numFrames) {
-        // try_lock: the audio thread never blocks if a wavetable load is in progress.
-        if (!_lock.try_lock()) {
+        // Reintento acotado: los cambios de control retienen _lock unos microsegundos
+        // y un único try_lock fallido dejaba un hueco audible. Nunca bloquea.
+        bool locked = _lock.try_lock();
+        for (int attempt = 0; !locked && attempt < 64; ++attempt) {
+            std::this_thread::yield();
+            locked = _lock.try_lock();
+        }
+        if (!locked) {
             memset(left,  0, numFrames * sizeof(float));
             memset(right, 0, numFrames * sizeof(float));
             return;
         }
 
+        const ScopedNoDenormals noDenormals;
         const int kChunk = vital::kMaxBufferSize; // 128
         int offset = 0;
 
@@ -344,6 +436,7 @@ public:
     }
 
     void setParameter(const std::string &name, float value) {
+        if (!std::isfinite(value)) return;   // un NaN deja filtros/FX mudos
         std::lock_guard<std::mutex> lock(_lock);
         _setRaw(name.c_str(), value);
         if (name == "oversampling")
@@ -393,6 +486,7 @@ public:
     // ─── Wavetable loading ───────────────────────────────────────────────────
 
     bool loadWavetableFromJSON(const std::string &jsonStr, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         if (jsonStr.empty()) return false;
         try {
@@ -451,7 +545,8 @@ public:
         it->second->set(cur);
     }
 
-    bool loadWavetableFromSamples(const float *samples, int sampleCount, int sampleRate, int oscIndex) {
+    bool loadWavetableFromSamples(const float *samples, int sampleCount, int /*sampleRate*/, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         if (!samples || sampleCount <= 0) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
@@ -468,6 +563,7 @@ public:
     }
 
     std::string wavetableNameForOscillator(int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return "";
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return "";
@@ -475,6 +571,7 @@ public:
     }
 
     void setWavetableName(const std::string &name, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return;
@@ -483,6 +580,7 @@ public:
 
     FrameList getDisplayFrames(int oscIndex) {
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return {};
+        std::lock_guard<std::mutex> edit(_editLock);
         return _displayFrames[oscIndex];
     }
 
@@ -545,6 +643,7 @@ public:
     }
 
     void setModulationAmount(float amount, const std::string &source, const std::string &destination) {
+        if (!std::isfinite(amount)) return;
         std::lock_guard<std::mutex> lock(_lock);
         vital::ModulationConnectionBank &bank = _engine->getModulationBank();
         vital::ModulationConnection *connection = _modConnectionLocked(source, destination);
@@ -657,6 +756,11 @@ public:
 
     void disconnectModulation(const std::string &src, const std::string &dst) {
         std::lock_guard<std::mutex> lock(_lock);
+        _disconnectLocked(src, dst);
+    }
+
+    /// Requiere _lock. Reciben copias: la recursión borra entradas del mapa.
+    void _disconnectLocked(const std::string src, const std::string dst) {
         auto key = std::make_pair(src, dst);
         auto it = _modConnections.find(key);
         if (it == _modConnections.end()) return;
@@ -680,38 +784,71 @@ public:
             _engine->disconnectModulation(change);
         }
 
+        // El slot se reutiliza: sin esto la siguiente conexión hereda
+        // amount / bipolar / stereo / bypass / power de la anterior.
+        auto *proc = connection->modulation_processor.get();
+        proc->setBaseValue(0.0f);
+        proc->setBipolar(false);
+        proc->setStereo(false);
+        const std::string slot = "modulation_" + std::to_string(proc->index() + 1) + "_";
+        _setRaw((slot + "amount").c_str(), 0.0f);
+        _setRaw((slot + "bypass").c_str(), 0.0f);
+        _setRaw((slot + "power").c_str(), 0.0f);
+
         // Free the bank slot (same as SynthBase::disconnectModulation).
         connection->source_name.clear();
         connection->destination_name.clear();
         _modConnections.erase(key);
+
+        // Las rutas aux que apuntaban a este slot (modulation_N_*) quedarían
+        // gobernando a la próxima conexión que lo reutilice.
+        std::vector<std::pair<std::string, std::string>> dependents;
+        for (const auto &entry : _modConnections)
+            if (entry.first.second.compare(0, slot.size(), slot) == 0)
+                dependents.push_back(entry.first);
+        for (const auto &dependent : dependents)
+            _disconnectLocked(dependent.first, dependent.second);
     }
 
     /// Mismas claves que el NSDictionary de iOS: source, destination, amount,
     /// bipolar, stereo, bypass, power, index  (devuelto como JSON array).
     std::string listModulationsJSON() {
-        std::lock_guard<std::mutex> lock(_lock);
-        json arr = json::array();
-        for (const auto &entry : _modConnections) {
-            auto *proc = entry.second->modulation_processor.get();
-            float amount = proc->currentBaseValue();
-            int idx = proc->index();
-            float power = 0.0f;
-            bool bypass = proc->isBypassed();
-            {
-                std::string pname = "modulation_" + std::to_string(idx + 1) + "_power";
-                auto pit = _controls.find(pname);
+        struct Row {
+            std::string source, destination;
+            float amount, power;
+            bool bipolar, stereo, bypass;
+            int index;
+        };
+        std::vector<Row> rows;
+        rows.reserve(vital::kMaxModulationConnections);
+        {
+            // La UI sondea esto cada 1,2 s: bajo _lock solo se copia; el JSON se arma fuera.
+            std::lock_guard<std::mutex> lock(_lock);
+            for (const auto &entry : _modConnections) {
+                auto *proc = entry.second->modulation_processor.get();
+                const int idx = proc->index();
+                float power = 0.0f;
+                auto pit = _controls.find("modulation_" + std::to_string(idx + 1) + "_power");
                 if (pit != _controls.end())
                     power = ((float)pit->second->value()) / 10.0f; // normalize to ~-1…1
+                rows.push_back({ entry.first.first, entry.first.second,
+                                 (float)proc->currentBaseValue(), power,
+                                 proc->isBipolar() ? true : false,
+                                 proc->isStereo() ? true : false,
+                                 proc->isBypassed() ? true : false, idx });
             }
+        }
+        json arr = json::array();
+        for (const Row &row : rows) {
             json o;
-            o["source"]      = entry.first.first;
-            o["destination"] = entry.first.second;
-            o["amount"]      = amount;
-            o["bipolar"]     = proc->isBipolar() ? true : false;
-            o["stereo"]      = proc->isStereo() ? true : false;
-            o["bypass"]      = bypass ? true : false;
-            o["power"]       = power;
-            o["index"]       = idx;
+            o["source"]      = row.source;
+            o["destination"] = row.destination;
+            o["amount"]      = row.amount;
+            o["bipolar"]     = row.bipolar;
+            o["stereo"]      = row.stereo;
+            o["bypass"]      = row.bypass;
+            o["power"]       = row.power;
+            o["index"]       = row.index;
             arr.push_back(o);
         }
         return arr.dump();
@@ -740,12 +877,14 @@ public:
     int maxWavetableFrames() { return vital::kNumOscillatorWaveFrames; }
 
     int numFramesForOscillator(int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return 0;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         return wt ? wt->numFrames() : 0;
     }
 
     bool setNumFrames(int numFrames, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         int n = std::max(1, std::min(numFrames, vital::kNumOscillatorWaveFrames));
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
@@ -755,6 +894,7 @@ public:
     }
 
     std::vector<float> getFrameSamples(int oscIndex, int frameIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return {};
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return {};
@@ -766,6 +906,7 @@ public:
     }
 
     bool setFrameSamples(const std::vector<float> &samples, int oscIndex, int frameIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         const int kSize = vital::WaveFrame::kWaveformSize;
         if ((int)samples.size() < kSize) return false;
@@ -796,6 +937,7 @@ public:
     }
 
     bool fillFrameWithShape(int shape, int oscIndex, int frameIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -803,6 +945,7 @@ public:
     }
 
     bool fillAllFramesWithShape(int shape, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -814,6 +957,7 @@ public:
     }
 
     bool copyFrame(int fromFrame, int toFrame, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -852,6 +996,7 @@ public:
     }
 
     bool commitWavetable(int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -864,6 +1009,7 @@ public:
     }
 
     bool expandWavetableToFrames(int numFrames, int oscIndex, bool interpolate) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         int target = std::max(1, std::min(numFrames, vital::kNumOscillatorWaveFrames));
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
@@ -884,11 +1030,11 @@ public:
         wt->setNumFrames(target);
 
         if (!interpolate || oldN == 1 || target == 1) {
-            if (oldN == 1 && target > 1) {
+            // Todos los frames nuevos reciben contenido válido (el anterior más cercano).
+            for (int f = 0; f < target; ++f) {
                 vital::WaveFrame frame;
-                frame.loadTimeDomain(oldFrames[0].data());
-                for (int f = 0; f < target; ++f)
-                    wt->loadWaveFrame(&frame, f);
+                frame.loadTimeDomain(oldFrames[std::min(oldN - 1, f * oldN / target)].data());
+                wt->loadWaveFrame(&frame, f);
             }
             return true;
         }
@@ -909,6 +1055,7 @@ public:
     }
 
     std::vector<float> getFrameAmplitudes(int oscIndex, int frameIndex, int harmonicCount) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return {};
         if (harmonicCount <= 0) return {};
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
@@ -931,6 +1078,7 @@ public:
     }
 
     std::vector<float> getFramePhases(int oscIndex, int frameIndex, int harmonicCount) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return {};
         if (harmonicCount <= 0) return {};
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
@@ -957,6 +1105,7 @@ public:
     bool setFrameSpectrumAmplitudes(const std::vector<float> &amps,
                                     const std::vector<float> *phases,
                                     int oscIndex, int frameIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         int count = (int)amps.size();
         if (count <= 0) return false;
@@ -1098,6 +1247,7 @@ public:
             case 5: src->initSawDown(); break;
             default: return false;
         }
+        src->render();
         return true;
     }
 
@@ -1133,6 +1283,7 @@ public:
         LineGenerator *src = _lfoSource(lfoIndex);
         if (!src) return false;
         src->setSmooth(enabled);
+        src->render();
         return true;
     }
 
@@ -1140,6 +1291,7 @@ public:
         LineGenerator *src = _lfoSource(lfoIndex);
         if (!src) return false;
         src->flipHorizontal();
+        src->render();
         return true;
     }
 
@@ -1147,6 +1299,7 @@ public:
         LineGenerator *src = _lfoSource(lfoIndex);
         if (!src) return false;
         src->flipVertical();
+        src->render();
         return true;
     }
 
@@ -1165,6 +1318,7 @@ public:
     }
 
     bool normalizeFrame(int frameIndex, int oscIndex, bool removeDC) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -1212,6 +1366,7 @@ public:
     }
 
     bool interpolateFramesFrom(int fromFrame, int toFrame, int mode, int oscIndex) {
+        std::lock_guard<std::mutex> edit(_editLock);
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
@@ -1306,41 +1461,71 @@ public:
             disconnectModulation(key.first, key.second);
 
         // 2. Re-create each connection (per-slot values by preset position, 1-based).
-        int created = 0;
+        // Si una entrada falla, los slots reales se corren respecto del preset: los
+        // destinos "modulation_K_*" (aux) se traducen al slot que realmente ocupa K.
         const int count = std::min((int)it->size(), (int)vital::kMaxModulationConnections);
-        for (int i = 0; i < count; ++i) {
-            try {
-                json entry = (*it)[(size_t)i];
-                if (!entry.is_object()) continue;
-                std::string srcName = entry.value("source", std::string());
-                std::string dstName = entry.value("destination", std::string());
-                if (srcName.empty() || dstName.empty()) continue;
-
-                const std::string prefix = "modulation_" + std::to_string(i + 1) + "_";
-
-                float amount = vitalJsonFloat(settings, prefix + "amount", 0.0f);
-                if (!connectModulation(srcName, dstName, amount)) continue;
+        std::map<int, int> slotOfPreset;
+        std::vector<int> deferred;
+        int created = 0;
+        for (int i = 0; i < count; ++i)
+            if (_applyPresetModulation(settings, (*it)[(size_t)i], i, slotOfPreset, &deferred))
                 ++created;
-
-                if (vitalJsonHasKey(settings, prefix + "bipolar"))
-                    setModulationBipolar(vitalJsonFloat(settings, prefix + "bipolar", 0.0f) > 0.5f,
-                                         srcName, dstName);
-                if (vitalJsonHasKey(settings, prefix + "stereo"))
-                    setModulationStereo(vitalJsonFloat(settings, prefix + "stereo", 0.0f) > 0.5f,
-                                        srcName, dstName);
-                if (vitalJsonHasKey(settings, prefix + "bypass"))
-                    setModulationBypass(vitalJsonFloat(settings, prefix + "bypass", 0.0f) > 0.5f,
-                                        srcName, dstName);
-                if (vitalJsonHasKey(settings, prefix + "power")) {
-                    // Preset stores the raw Vital value (±10); the public API takes ±1.
-                    float rawPower = vitalJsonFloat(settings, prefix + "power", 0.0f);
-                    setModulationPower(rawPower / 10.0f, srcName, dstName);
-                }
-            } catch (...) {
-                continue;
-            }
-        }
+        for (int i : deferred)
+            if (_applyPresetModulation(settings, (*it)[(size_t)i], i, slotOfPreset, nullptr))
+                ++created;
         return created;
+    }
+
+    /// Crea la conexión número `i` del preset. Si apunta a otra modulación que aún
+    /// no existe y `deferred` no es null, la pospone.
+    bool _applyPresetModulation(json &settings, json entry, int i,
+                                std::map<int, int> &slotOfPreset, std::vector<int> *deferred) {
+        try {
+            if (!entry.is_object()) return false;
+            const std::string srcName = entry.value("source", std::string());
+            std::string dstName = entry.value("destination", std::string());
+            if (srcName.empty() || dstName.empty()) return false;
+
+            static const std::string kModPrefix = "modulation_";
+            if (dstName.compare(0, kModPrefix.size(), kModPrefix) == 0) {
+                const size_t sep = dstName.find('_', kModPrefix.size());
+                if (sep == std::string::npos) return false;
+                const int target = std::atoi(dstName.c_str() + kModPrefix.size());
+                auto found = slotOfPreset.find(target);
+                if (found == slotOfPreset.end()) {
+                    if (deferred) deferred->push_back(i);
+                    return false;
+                }
+                dstName = kModPrefix + std::to_string(found->second) + dstName.substr(sep);
+            }
+
+            const std::string prefix = kModPrefix + std::to_string(i + 1) + "_";
+            const float amount = vitalJsonFloat(settings, prefix + "amount", 0.0f);
+            if (!connectModulation(srcName, dstName, amount)) return false;
+            {
+                std::lock_guard<std::mutex> lock(_lock);
+                if (auto *c = _modConnectionLocked(srcName, dstName))
+                    slotOfPreset[i + 1] = c->modulation_processor->index() + 1;
+            }
+
+            if (vitalJsonHasKey(settings, prefix + "bipolar"))
+                setModulationBipolar(vitalJsonFloat(settings, prefix + "bipolar", 0.0f) > 0.5f,
+                                     srcName, dstName);
+            if (vitalJsonHasKey(settings, prefix + "stereo"))
+                setModulationStereo(vitalJsonFloat(settings, prefix + "stereo", 0.0f) > 0.5f,
+                                    srcName, dstName);
+            if (vitalJsonHasKey(settings, prefix + "bypass"))
+                setModulationBypass(vitalJsonFloat(settings, prefix + "bypass", 0.0f) > 0.5f,
+                                    srcName, dstName);
+            if (vitalJsonHasKey(settings, prefix + "power")) {
+                // Preset stores the raw Vital value (±10); the public API takes ±1.
+                const float rawPower = vitalJsonFloat(settings, prefix + "power", 0.0f);
+                setModulationPower(rawPower / 10.0f, srcName, dstName);
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     int loadModulationsFromPresetJSON(const char *data, size_t len) {
@@ -1377,7 +1562,7 @@ public:
         try {
             std::lock_guard<std::mutex> lock(_lock);
             return vitalLoadSampleIntoEngine(_engine, data.data(), sampleCount,
-                                             sampleRate, _sampleRate);
+                                             sampleRate);
         } catch (...) {
             return false;
         }
@@ -1560,6 +1745,7 @@ public:
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream * /*stream*/,
                                           void *audioData,
                                           int32_t numFrames) override {
+        const ScopedNoDenormals noDenormals;
         float *out = static_cast<float *>(audioData);
         VitalCore *core = gCore.load(std::memory_order_acquire);
         if (!core) {
@@ -1820,6 +2006,10 @@ JFN(jfloat, tuneForOscillator)(JNIEnv *, jobject, jint osc) {
 }
 JFN(void, setTune)(JNIEnv *, jobject, jfloat tune, jint osc) {
     CORE_VOID; c->setTune(tune, osc);
+}
+
+JFN(void, resetToInit)(JNIEnv *, jobject) {
+    CORE_VOID; c->resetToInit();
 }
 
 JFN(void, loadDefaultWavetables)(JNIEnv *, jobject) {
