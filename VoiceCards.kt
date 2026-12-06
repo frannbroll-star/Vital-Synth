@@ -2140,7 +2140,7 @@ enum class FilterSlope(
 ) {
     LOW6("Low 6", 0, 0f, 0f),
     LOW12("Low 12", 0, 0f, 0f),
-    LOW18("Low 18", 1, 0f, 0f),
+    LOW18("Low 18", 1, 0f, 0f, 0),
     LOW24("Low 24", 1, 0f, 0f),
     NOTCH("Notch", 2, 0.5f, 0f),
     BAND("Band", 0, 0.5f, 0f),
