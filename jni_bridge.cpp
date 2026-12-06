@@ -189,6 +189,18 @@ static float vitalFrameSpan(const vital::WaveFrame &frame) {
     return maxValue - minValue;
 }
 
+/// True DC removal. WaveFrame::removedDc() reads frequency_domain[0].imag(), which is
+/// the DC bin only in the Apple vDSP packed layout; with the kissfft transform used on
+/// Android that value is always 0, so removedDc() leaves the time-domain DC in place
+/// (an offset in an FM modulator, scaled by the changing depth, bends the pitch).
+/// Subtracting the real mean gives the intended result on every platform.
+static void vitalRemoveDcBuffer(float *buf, int n) {
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += buf[i];
+    const float mean = (float)(sum / n);
+    for (int i = 0; i < n; ++i) buf[i] -= mean;
+}
+
 /// Load float samples into a Wavetable by slicing into kWaveformSize frames.
 /// Normalizes like WavetableCreator::render / postRender; the default flags are
 /// those of WavetableCreator::clear().
@@ -205,6 +217,8 @@ static bool vitalLoadFrames(vital::Wavetable *wt, const float *samples, int coun
         int start = f * kSize;
         int avail = std::min(kSize, count - start);
         if (avail > 0) std::copy(samples + start, samples + start + avail, buf);
+        if (removeAllDc)
+            vitalRemoveDcBuffer(buf, kSize);
         frame.loadTimeDomain(buf);   // loadTimeDomain calls toFrequencyDomain internally
         if (removeAllDc)
             frame.removedDc();
@@ -317,6 +331,24 @@ public:
         _setRaw("env_1_release_power", 2.0f);
         _setRaw("env_2_attack",        0.26591f);
         _setRaw("env_3_attack",        0.26591f);
+        _setRaw("env_4_attack",        0.26591f);
+        _setRaw("env_5_attack",        0.26591f);
+        _setRaw("env_6_attack",        0.26591f);
+
+        // Envolventes de modulación lineales (mapping.py env_power: sin offset).
+        for (int e = 2; e <= vital::kNumEnvelopes; ++e) {
+            const std::string p = "env_" + std::to_string(e) + "_";
+            _setRaw((p + "decay_power").c_str(),   0.0f);
+            _setRaw((p + "release_power").c_str(), 0.0f);
+        }
+        // Decay que dibuja VoiceCards.kt (knob 0.42). Release queda en el default de Vital (90 ms).
+        for (int e = 1; e <= vital::kNumEnvelopes; ++e)
+            _setRaw(("env_" + std::to_string(e) + "_decay").c_str(), 0.80417f);
+
+        // Sampler al filtro 1 y LFO SMOOTH apagado, como los muestra VoiceCards.kt.
+        _setRaw("sample_destination", 0.0f);
+        for (int l = 1; l <= vital::kNumLfos; ++l)
+            _setRaw(("lfo_" + std::to_string(l) + "_smooth_mode").c_str(), 0.0f);
 
         // Estado inicial que dibuja VoiceCards.kt (FilterSection / OscillatorSection). El motor no lo
         // sembraba: arrancaba (y tras INIT quedaba) con los defaults de Vital mientras los knobs
@@ -1032,6 +1064,7 @@ public:
             float buf[vital::WaveFrame::kWaveformSize];
             const float *src = wt->getBuffer(f);
             std::copy(src, src + vital::WaveFrame::kWaveformSize, buf);
+            vitalRemoveDcBuffer(buf, vital::WaveFrame::kWaveformSize);
             frame.loadTimeDomain(buf);
             frame.removedDc();
             maxSpan = std::max(vitalFrameSpan(frame), maxSpan);
@@ -1366,6 +1399,8 @@ public:
         float timeBuf[vital::WaveFrame::kWaveformSize];
         std::copy(buf, buf + vital::WaveFrame::kWaveformSize, timeBuf);
         vital::WaveFrame frame;
+        if (removeDC)
+            vitalRemoveDcBuffer(timeBuf, vital::WaveFrame::kWaveformSize);
         frame.loadTimeDomain(timeBuf);
         if (removeDC)
             frame.removedDc();
