@@ -178,22 +178,40 @@ static std::vector<uint8_t> vitalBase64Decode(const std::string &s) {
     return out;
 }
 
+/// Peak-to-peak span of a frame, measured like WavetableCreator::render (zero included).
+static float vitalFrameSpan(const vital::WaveFrame &frame) {
+    float maxValue = 0.0f;
+    float minValue = 0.0f;
+    for (int i = 0; i < vital::WaveFrame::kWaveformSize; ++i) {
+        maxValue = std::max(frame.time_domain[i], maxValue);
+        minValue = std::min(frame.time_domain[i], minValue);
+    }
+    return maxValue - minValue;
+}
+
 /// Load float samples into a Wavetable by slicing into kWaveformSize frames.
-static bool vitalLoadFrames(vital::Wavetable *wt, const float *samples, int count) {
+/// Normalizes like WavetableCreator::render / postRender; the default flags are
+/// those of WavetableCreator::clear().
+static bool vitalLoadFrames(vital::Wavetable *wt, const float *samples, int count,
+                            bool removeAllDc = true, bool fullNormalize = true) {
     const int kSize = vital::WaveFrame::kWaveformSize;
     int numFrames = std::max(1, count / kSize);
     numFrames = std::min(numFrames, vital::kNumOscillatorWaveFrames);
     wt->setNumFrames(numFrames);
     vital::WaveFrame frame;
+    float maxSpan = 0.0f;
     for (int f = 0; f < numFrames; ++f) {
         float buf[kSize] = {};
         int start = f * kSize;
         int avail = std::min(kSize, count - start);
         if (avail > 0) std::copy(samples + start, samples + start + avail, buf);
         frame.loadTimeDomain(buf);   // loadTimeDomain calls toFrequencyDomain internally
+        if (removeAllDc)
+            frame.removedDc();
+        maxSpan = std::max(vitalFrameSpan(frame), maxSpan);
         wt->loadWaveFrame(&frame, f);
     }
-    wt->postProcess(1.0f);
+    wt->postProcess(fullNormalize ? maxSpan : 0.0f);
     wt->markUsed();
     return true;
 }
@@ -360,9 +378,12 @@ public:
             const vital::WaveFrame *frame =
                 vital::PredefinedWaveFrames::getWaveFrame(shapes[i]);
             wt->setNumFrames(1);
-            wt->loadWaveFrame(frame);
+            vital::WaveFrame initFrame;
+            initFrame.copy(frame);
+            initFrame.removedDc();
+            wt->loadWaveFrame(&initFrame, 0);
             wt->setName("Init");
-            wt->postProcess(1.0f);
+            wt->postProcess(vitalFrameSpan(initFrame));
             wt->markUsed();
             // _displayFrames[i] stays empty — predefined waveforms are drawn by the UI.
         }
@@ -515,7 +536,10 @@ public:
                     }
 
                     // FFT work WITHOUT holding _lock (markUsed() publishes atomically).
-                    bool ok = vitalLoadFrames(wt, floats.data(), numSamples);
+                    // Same flags and defaults as WavetableCreator::jsonToState.
+                    bool ok = vitalLoadFrames(wt, floats.data(), numSamples,
+                                              j.value("remove_all_dc", true),
+                                              j.value("full_normalize", false));
                     if (ok) {
                         wt->setName(tableName);
                         FrameList frames = vitalCaptureDisplayFrames(floats.data(), numSamples);
@@ -1000,7 +1024,20 @@ public:
         if (oscIndex < 0 || oscIndex >= vital::kNumOscillators) return false;
         vital::Wavetable *wt = _engine->getWavetable(oscIndex);
         if (!wt) return false;
-        wt->postProcess(1.0f);
+        // Same normalization as a creator render: one gain for the whole table,
+        // taken from its real span, so repeated commits do not accumulate gain.
+        float maxSpan = 0.0f;
+        vital::WaveFrame frame;
+        for (int f = 0; f < wt->numFrames(); ++f) {
+            float buf[vital::WaveFrame::kWaveformSize];
+            const float *src = wt->getBuffer(f);
+            std::copy(src, src + vital::WaveFrame::kWaveformSize, buf);
+            frame.loadTimeDomain(buf);
+            frame.removedDc();
+            maxSpan = std::max(vitalFrameSpan(frame), maxSpan);
+            wt->loadWaveFrame(&frame, f);
+        }
+        wt->postProcess(maxSpan);
         wt->markUsed();
         _rebuildDisplayFrames(oscIndex);
         std::lock_guard<std::mutex> lock(_lock);
