@@ -55,7 +55,7 @@ namespace vital {
     constexpr mono_float kNoMidiTrackDefault = 48.0f;
     
     const poly_float kFmPhaseMult = kPhaseMult / 8.0f;
-    const poly_int kMaxFmModulation = 16;
+    const poly_int kMaxFmModulation = 48;
 
     force_inline poly_int passThroughPhase(poly_int phase, poly_float, poly_int, const poly_float*, int) {
       return phase;
