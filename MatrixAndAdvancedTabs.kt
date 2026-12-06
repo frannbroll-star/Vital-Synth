@@ -139,9 +139,17 @@ private val mxFallbackDestinations = listOf(
     "osc_1_phase", "osc_2_phase", "osc_3_phase",
     "osc_1_spectral_morph_amount", "osc_2_spectral_morph_amount", "osc_3_spectral_morph_amount",
     "osc_1_distortion_amount", "osc_2_distortion_amount", "osc_3_distortion_amount",
-    "sample_level", "sample_pan", "sample_transpose",
+    "osc_1_unison_blend", "osc_2_unison_blend", "osc_3_unison_blend",
+    "osc_1_stereo_spread", "osc_2_stereo_spread", "osc_3_stereo_spread",
+    "osc_1_frame_spread", "osc_2_frame_spread", "osc_3_frame_spread",
+    "osc_1_distortion_spread", "osc_2_distortion_spread", "osc_3_distortion_spread",
+    "osc_1_detune_power", "osc_2_detune_power", "osc_3_detune_power",
+    "sample_level", "sample_pan", "sample_transpose", "sample_tune", "voice_tune", "portamento_time",
     "volume", "env_1_attack", "env_1_decay", "env_1_sustain", "env_1_release",
-    "lfo_1_frequency", "lfo_2_frequency", "macro_control_1", "macro_control_2",
+    "lfo_1_frequency", "lfo_2_frequency", "lfo_1_tempo", "lfo_2_tempo",
+    "lfo_1_phase", "lfo_2_phase", "lfo_1_fade_time", "lfo_2_fade_time", "lfo_1_delay_time", "lfo_2_delay_time",
+    "env_2_attack", "env_2_decay", "env_2_sustain", "env_2_release",
+    "macro_control_1", "macro_control_2", "macro_control_3", "macro_control_4",
     "reverb_dry_wet", "delay_dry_wet", "chorus_dry_wet", "flanger_dry_wet", "phaser_dry_wet",
     "distortion_drive", "filter_fx_cutoff", "eq_low_gain", "eq_band_gain", "eq_high_gain",
 )
@@ -174,12 +182,15 @@ private fun mxMerge(synth: SynthState, json: String): List<MxRow>? {
         val src = o.optString("source", "")
         val dst = o.optString("destination", "")
         if (src.isEmpty() || dst.isEmpty()) continue
+        if (filterFormantYDestRegex.matches(dst)) continue // compañera interna de formant_x (la mueve SynthState)
         val engineAmount = o.optDouble("amount", 0.0).toFloat()
         val conn = pinned.firstOrNull { it.source == src && it.destination == dst }
-        val amount = if (conn != null && abs(engineModAmount(conn.amount, dst) - engineAmount) < 0.00001f) {
+        // Misma escala por destino que SynthState (warp Sync ×1.3, FM sub ×1.5, resonancia de Comb ×0.5, cutoff…).
+        val scale = synth.modDistType(dst)
+        val amount = if (conn != null && abs(engineModAmount(conn.amount, dst, scale) - engineAmount) < 0.00001f) {
             conn.amount
         } else {
-            uiModAmount(engineAmount, dst)
+            uiModAmount(engineAmount, dst, scale)
         }
         val bypass = o.optBoolean("bypass", false)
         if (amount != 0f || bypass || conn != null) {
@@ -232,7 +243,37 @@ private object MxNative {
         found
     }
 
-    /** name = "setModulationBipolar" | "setModulationStereo". true si existía y se pudo invocar. */
+    /** setModulationPower(Float, String, String[, Boolean]). true si existía y se pudo invocar. */
+    fun callFloat(engine: SynthEngine, name: String, value: Float, source: String, dest: String): Boolean {
+        val w = wrapperOf(engine) ?: return false
+        val m = w.javaClass.methods.firstOrNull {
+            it.name == name && it.parameterTypes.size in 3..4 &&
+                it.parameterTypes[0] == java.lang.Float.TYPE &&
+                it.parameterTypes[1] == String::class.java && it.parameterTypes[2] == String::class.java
+        } ?: return false
+        return try {
+            if (m.parameterTypes.size == 3) m.invoke(w, value, source, dest) else m.invoke(w, value, source, dest, false)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** "modulationSourceNames" | "modulationDestinationNames" (List<String>); vacío si el motor no los ofrece. */
+    @Suppress("UNCHECKED_CAST")
+    fun names(engine: SynthEngine, name: String): List<String> {
+        val w = wrapperOf(engine) ?: return emptyList()
+        val m = w.javaClass.methods.firstOrNull {
+            it.name == name && it.parameterTypes.size == 1 && it.parameterTypes[0] == java.lang.Boolean.TYPE
+        } ?: return emptyList()
+        return try {
+            (m.invoke(w, false) as? List<String>) ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /** name = "setModulationBipolar" | "setModulationStereo" | "setModulationBypass". true si existía y se pudo invocar. */
     fun callFlag(engine: SynthEngine, name: String, flag: Boolean, source: String, dest: String): Boolean {
         val w = wrapperOf(engine) ?: return false
         val m = w.javaClass.methods.firstOrNull {
@@ -261,6 +302,8 @@ fun MatrixTabFull() {
     var pickDest by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var holdUntil by remember { mutableStateOf(0L) }
+    var engineSources by remember { mutableStateOf<List<String>>(emptyList()) }
+    var engineDests by remember { mutableStateOf<List<String>>(emptyList()) }
 
     suspend fun refreshNow() {
         val json = withContext(Dispatchers.Default) { synth.readEngineModulations() } ?: return
@@ -280,6 +323,12 @@ fun MatrixTabFull() {
     }
 
     LaunchedEffect(Unit) {
+        // Fuentes y destinos reales del motor (osc_N_frame_spread, distortion_spread, lfo_N_fade_time…), no solo la lista fija.
+        withContext(Dispatchers.Default) {
+            engineSources = MxNative.names(synth.engine, "modulationSourceNames")
+            engineDests = MxNative.names(synth.engine, "modulationDestinationNames")
+                .filterNot { filterFormantYDestRegex.matches(it) }
+        }
         refreshNow()
         while (true) {
             delay(1000)
@@ -287,8 +336,12 @@ fun MatrixTabFull() {
         }
     }
 
-    val sources = remember(rows) { (mxFallbackSources + rows.map { it.source }).distinct() }
-    val destinations = remember(rows) { (mxFallbackDestinations + rows.map { it.destination }).distinct() }
+    val sources = remember(rows, engineSources) {
+        (if (engineSources.isNotEmpty()) engineSources else mxFallbackSources).plus(rows.map { it.source }).distinct()
+    }
+    val destinations = remember(rows, engineDests) {
+        (if (engineDests.isNotEmpty()) engineDests else mxFallbackDestinations).plus(rows.map { it.destination }).distinct()
+    }
 
     val q = filter.trim().lowercase()
     val visible = if (q.isEmpty()) rows else rows.filter {
@@ -303,6 +356,20 @@ fun MatrixTabFull() {
     fun sendCtl(row: MxRow, suffix: String, value: Float) {
         if (row.index < 0) return
         synth.engine.setParam("modulation_${row.index + 1}_$suffix", value)
+    }
+
+    /** BYPASS: setModulationBypass del wrapper (JNI) y, si no existe, el parámetro modulation_<n>_bypass. */
+    fun sendBypass(row: MxRow, v: Boolean) {
+        if (!MxNative.callFlag(synth.engine, "setModulationBypass", v, row.source, row.destination)) {
+            sendCtl(row, "bypass", if (v) 1f else 0f)
+        }
+    }
+
+    /** MORPH: setModulationPower(-1…1) del wrapper; el respaldo manda modulation_<n>_power = p × 10. */
+    fun sendPower(row: MxRow, p: Float) {
+        if (!MxNative.callFloat(synth.engine, "setModulationPower", p, row.source, row.destination)) {
+            sendCtl(row, "power", p * 10f)
+        }
     }
 
     Panel(Modifier.fillMaxSize()) {
@@ -407,27 +474,31 @@ fun MatrixTabFull() {
                                             touch()
                                             val v = !row.bypass
                                             patch(row.key) { it.copy(bypass = v) }
-                                            sendCtl(row, "bypass", if (v) 1f else 0f)
+                                            sendBypass(row, v)
                                             refreshSoon()
                                         },
                                         onBipolar = {
                                             touch()
                                             val v = !row.bipolar
-                                            sendCtl(row, "bipolar", if (v) 1f else 0f)
-                                            MxNative.callFlag(synth.engine, "setModulationBipolar", v, row.source, row.destination)
+                                            patch(row.key) { it.copy(bipolar = v) }
+                                            if (!MxNative.callFlag(synth.engine, "setModulationBipolar", v, row.source, row.destination)) {
+                                                sendCtl(row, "bipolar", if (v) 1f else 0f)
+                                            }
                                             refreshSoon()
                                         },
                                         onStereo = {
                                             touch()
                                             val v = !row.stereo
-                                            sendCtl(row, "stereo", if (v) 1f else 0f)
-                                            MxNative.callFlag(synth.engine, "setModulationStereo", v, row.source, row.destination)
+                                            patch(row.key) { it.copy(stereo = v) }
+                                            if (!MxNative.callFlag(synth.engine, "setModulationStereo", v, row.source, row.destination)) {
+                                                sendCtl(row, "stereo", if (v) 1f else 0f)
+                                            }
                                             refreshSoon()
                                         },
                                         onPower = { p ->
                                             touch()
                                             patch(row.key) { it.copy(power = p) }
-                                            sendCtl(row, "power", p * 10f)
+                                            sendPower(row, p)
                                         },
                                         onAmount = { a ->
                                             touch()
@@ -727,6 +798,9 @@ private val ADV_SPECS: Map<String, AdvSpec> = buildList {
         add(AdvSpec(k("unison_blend"), 0f, 1f, 0.8f))
         add(AdvSpec(k("detune_power"), -5f, 5f, 0.65f))
         add(AdvSpec(k("detune_range"), 0f, 48f, 2f / 48f))
+        // mapping.py: frame_spread = Uni WTPos × 1.28 (0…128 frames); distortion_spread = Uni Warp / 200 (±0.5).
+        add(AdvSpec(k("frame_spread"), 0f, 128f, 0f))
+        add(AdvSpec(k("distortion_spread"), -0.5f, 0.5f, 0.5f))
     }
     add(AdvSpec("portamento_time", -10f, 4f, 0f))
     add(AdvSpec("voice_tune", -1f, 1f, 0.5f))
@@ -747,7 +821,7 @@ private val ADV_INT_PARAMS = buildList {
         add("osc_${n}_unison_voices"); add("osc_${n}_spectral_morph_type"); add("osc_${n}_stack_style")
         add("osc_${n}_midi_track"); add("osc_${n}_smooth_interpolation")
     }
-    addAll(listOf("polyphony", "legato", "portamento_force", "voice_priority", "voice_transpose", "oversampling", "mpe_enabled"))
+    addAll(listOf("polyphony", "legato", "portamento_force", "portamento_scale", "voice_priority", "voice_transpose", "oversampling", "mpe_enabled"))
 }
 
 /** Lee los valores del motor para pintar el estado real. Si el motor aún no arrancó no toca nada. */
@@ -866,6 +940,7 @@ private fun VoiceSettingsCard() {
     val poly = s.i("polyphony", 16).coerceIn(1, 32)
     val legato = s.b("legato")
     val alwaysGlide = s.b("portamento_force")
+    val glideScaled = s.b("portamento_scale")
     val priority = s.i("voice_priority", 4).coerceIn(0, advPriorityNames.size - 1)
     val octave = (s.f("voice_transpose", 0f) / 12f).roundToInt().coerceIn(-4, 4)
     val glide = s.f("portamento_time", 0f)
@@ -930,6 +1005,12 @@ private fun VoiceSettingsCard() {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Txt("ALWAYS GLIDE", size = 8f, color = VC.labelText, weight = FontWeight.Normal)
                     AdvToggle(if (alwaysGlide) "ON" else "OFF", alwaysGlide) { s.setB("portamento_force", !alwaysGlide) }
+                }
+
+                // portamento_scale (mapping.py: porta_scaled): el tiempo de glide crece con la distancia entre notas.
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Txt("SCALED GLIDE", size = 8f, color = VC.labelText, weight = FontWeight.Normal)
+                    AdvToggle(if (glideScaled) "ON" else "OFF", glideScaled) { s.setB("portamento_scale", !glideScaled) }
                 }
 
                 // OCTAVE = voice_transpose en pasos de 12 semitonos (−4…+4)
@@ -1004,6 +1085,18 @@ private fun OscAdvancedCard(n: Int) {
                 }
 
                 AdvKnob("ST SPREAD", k("stereo_spread"), modDest = k("stereo_spread"))
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    AdvKnob("UNI WT POS", k("frame_spread"), VC.modTeal, modDest = k("frame_spread"))
+                    Txt(percentLabel(s.f(k("frame_spread"), 0f)), size = 8f, color = VC.modTeal, mono = true)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    AdvKnob("UNI WARP", k("distortion_spread"), VC.gold, modDest = k("distortion_spread"))
+                    Txt(
+                        String.format(Locale.US, "%+d %%", ((s.f(k("distortion_spread"), 0.5f) * 2f - 1f) * 100f).roundToInt()),
+                        size = 8f, color = VC.gold, mono = true,
+                    )
+                }
                 AdvKnob("PHASE", k("phase"), modDest = k("phase"))
                 AdvKnob("RND PHASE", k("random_phase"), VC.modTeal, modDest = k("random_phase"))
 

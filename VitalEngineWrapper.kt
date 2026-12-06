@@ -15,7 +15,7 @@ import java.nio.ByteOrder
  *
  * Los públicos que comparten nombre y parámetros con un external (allNotesOff, setParameter,
  * getParameter, initLfoShape, connectModulation, disconnectModulation, listModulationsJSON,
- * stopRecording) reciben un parámetro `unused: Boolean = false` para evitar el choque de firmas.
+ * stopRecording, setModulationBipolar/Stereo/Bypass/Power, modulationSourceNames/DestinationNames) reciben un parámetro `unused: Boolean = false` para evitar el choque de firmas.
  * Desde fuera de la clase se siguen llamando igual (p. ej. wrapper.setParameter(n, v)).
  * Dentro de la clase, la llamada sin `unused` resuelve al external.
  */
@@ -228,6 +228,33 @@ class VitalEngineWrapper {
     fun listModulationsJSON(unused: Boolean = false): String =
         if (isReady) listModulationsJSON() else "[]"
 
+    /** ± de la fila de la matriz (ModulationConnection::setBipolar). MatrixAndAdvancedTabs.kt lo invoca por reflexión. */
+    fun setModulationBipolar(bipolar: Boolean, source: String, dest: String, unused: Boolean = false) {
+        if (isReady) setModulationBipolar(bipolar, source, dest)
+    }
+
+    /** ST (stereo) de la fila de la matriz. */
+    fun setModulationStereo(stereo: Boolean, source: String, dest: String, unused: Boolean = false) {
+        if (isReady) setModulationStereo(stereo, source, dest)
+    }
+
+    /** BYPASS de la fila: escribe modulation_<n>_bypass en el motor. */
+    fun setModulationBypass(bypass: Boolean, source: String, dest: String, unused: Boolean = false) {
+        if (isReady) setModulationBypass(bypass, source, dest)
+    }
+
+    /** Curva (MORPH) de la fila, -1…1 (el JNI la lleva a modulation_<n>_power = -10…10). */
+    fun setModulationPower(power: Float, source: String, dest: String, unused: Boolean = false) {
+        if (isReady) setModulationPower(power.coerceIn(-1f, 1f), source, dest)
+    }
+
+    /** Fuentes / destinos que el motor realmente acepta (para los selectores de la matriz). */
+    fun modulationSourceNames(unused: Boolean = false): List<String> =
+        if (isReady) try { modulationSourceNames().toList() } catch (e: Throwable) { emptyList() } else emptyList()
+
+    fun modulationDestinationNames(unused: Boolean = false): List<String> =
+        if (isReady) try { modulationDestinationNames().toList() } catch (e: Throwable) { emptyList() } else emptyList()
+
     fun startRecording(pfd: ParcelFileDescriptor): Boolean =
         if (isReady) startRecording(pfd.detachFd()) else false
 
@@ -343,6 +370,12 @@ class VitalEngineWrapper {
     private external fun setModulationAmount(amount: Float, source: String, dest: String)
     private external fun disconnectModulation(source: String, dest: String)
     private external fun listModulationsJSON(): String
+    private external fun setModulationBipolar(bipolar: Boolean, source: String, dest: String)
+    private external fun setModulationStereo(stereo: Boolean, source: String, dest: String)
+    private external fun setModulationBypass(bypass: Boolean, source: String, dest: String)
+    private external fun setModulationPower(power: Float, source: String, dest: String)
+    private external fun modulationSourceNames(): Array<String>
+    private external fun modulationDestinationNames(): Array<String>
     private external fun startRecording(fd: Int): Boolean
     private external fun stopRecording()
 }
