@@ -124,8 +124,11 @@ suspend fun SynthState.loadPresetFromJSON(context: Context, json: String): Strin
             if (ok) {
                 wavetableNames[i] = label
             } else {
-                embeddedWavetableFallback(label)?.let { engine.setParam("osc_${i + 1}_waveform", it.toFloat()) }
-                wavetableNames[i] = label
+                embeddedWavetableFallback(label)?.let {
+                    engine.setParam("osc_${i + 1}_waveform", it.toFloat())
+                    wavetableNames[i] = label
+                    WavetableCache.invalidate(i)
+                }
             }
         }
         for (i in 1..3) {

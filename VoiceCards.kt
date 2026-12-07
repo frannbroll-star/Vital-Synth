@@ -693,6 +693,9 @@ class SynthState(val engine: SynthEngine) {
         // Macros
         for (n in 1..4) putLinear("macro_control_$n")
 
+        // Volumen maestro: el motor lo guarda cuadrático (0…7399.44); la perilla VOL del header es la raíz.
+        rv("volume")?.let { put("volume", kotlin.math.sqrt(it.coerceAtLeast(0f) / 7399.4404f).coerceIn(0f, 1f)) }
+
         // Envolventes: inversas de pow(1.25) con ENV_TIME_MAX y de la curva -17.5 × (ui − 0.5) (+ offsets de ENV 1)
         for (n in 1..6) {
             fun k(stage: String) = "env_${n}_$stage"
@@ -1552,6 +1555,29 @@ private object EmbeddedWavetables {
         lock.withLock { VitalNativeExt.applyTable(osc, table.flat, table.frames) }
     }
 }
+
+/**
+ * Carga por etiqueta (la que guarda un preset en "wavetables") la tabla en el oscilador [osc] (1…3, como lo
+ * llama PresetBrowserDialog). Usa las embebidas de [embeddedWavetables] y, si la etiqueta no es una de ellas,
+ * busca `<etiqueta>.vitaltable` en filesDir/Wavetables o assets/Wavetables (tablas importadas).
+ * true si la tabla llegó al motor; invalida [WavetableCache] para que la onda se redibuje.
+ */
+suspend fun loadEmbeddedWavetableByLabel(context: Context, osc: Int, label: String): Boolean {
+    if (osc !in 1..3 || label.isBlank()) return false
+    if ('/' in label || '\\' in label) return false   // el nombre viene de un archivo externo: nada de rutas
+    val wt = embeddedWavetables.firstOrNull { it.label.equals(label, ignoreCase = true) }
+        ?: EmbeddedWt(label, if (label.endsWith(".vitaltable", ignoreCase = true)) label else "$label.vitaltable", null)
+    val ok = EmbeddedWavetables.load(context, osc - 1, wt)
+    if (ok) WavetableCache.invalidate(osc - 1)
+    return ok
+}
+
+/**
+ * Índice de forma que entiende el motor (osc_N_waveform) para cargar la tabla [label] cuando no hay JNI de tabla
+ * completa (p. ej. 4 = "Basic Shapes"), o null si esa etiqueta no tiene respaldo.
+ */
+fun embeddedWavetableFallback(label: String): Int? =
+    embeddedWavetables.firstOrNull { it.label.equals(label, ignoreCase = true) }?.fallbackWaveform
 
 @Composable
 private fun WtMenuHeader(text: String) {
