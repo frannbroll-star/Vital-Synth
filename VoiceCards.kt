@@ -309,29 +309,6 @@ internal fun SynthEngine.modulationsJsonOrNull(): String? = try {
     null
 }
 
-private const val SYNTH_VOLUME_MAX = 7399.4404f
-
-// Reglas de syncUiFromRaw (control crudo del motor → valor de pantalla).
-private val uiIdenticalRegex = Regex(
-    "osc_[123]_(on|level|phase|unison_blend|unison_voices|destination|distortion_type|spectral_morph_type|spectral_morph_amount|transpose)|" +
-        "sample_(on|level|loop|transpose|destination)|" +
-        "filter_[12]_(on|mix|model|style|filter_input)|" +
-        "env_[1-6]_sustain|" +
-        "lfo_[1-8]_(sync|tempo|sync_type|smooth_mode|phase)|" +
-        "random_[1-4]_(style|sync|tempo|stereo)|" +
-        "macro_control_[1-4]"
-)
-private val uiSignedRegex = Regex("osc_[123]_(pan|tune)|sample_pan|filter_[12]_keytrack")
-private val uiWaveFrameRegex = Regex("osc_[123]_wave_frame")
-private val uiUnisonDetuneRegex = Regex("osc_[123]_unison_detune")
-private val uiFilterDriveRegex = Regex("filter_[12]_drive")
-private val uiFilterBlendRegex = Regex("filter_[12]_blend")
-private val uiFormantTransposeRegex = Regex("filter_[12]_formant_transpose")
-private val uiBlendTransposeRegex = Regex("filter_[12]_blend_transpose")
-private val uiEnvTimeRegex = Regex("env_[1-6]_(attack|decay|release|hold)")
-private val uiLogFrequencyRegex = Regex("(lfo_[1-8]|random_[1-4])_frequency")
-private val uiFadeDelayRegex = Regex("lfo_[1-8]_(fade_time|delay_time)")
-
 val LocalSynth = staticCompositionLocalOf<SynthState> { error("SynthState not provided") }
 
 class SynthState(val engine: SynthEngine) {
@@ -590,85 +567,6 @@ class SynthState(val engine: SynthEngine) {
         }
     }
 
-    // ── Presets: estado de UI ↔ motor ──
-
-    /** Copia del estado de UI (valores en escala de pantalla) para guardarlo dentro del preset. */
-    fun uiSnapshot(): Map<String, Float> = HashMap(values)
-
-    /** Restaura valores de UI SIN tocar el motor (el motor ya recibió los valores crudos). */
-    fun restoreUi(map: Map<String, Float>) {
-        for ((key, v) in map) if (v.isFinite()) values[key] = v
-    }
-
-    /**
-     * Deriva el estado de la UI a partir de los valores CRUDOS del motor (inversa de las conversiones de
-     * los knobs de esta pantalla). Sirve para presets .vital reales, que no traen estado de UI.
-     * Los controles que no se conocen (p. ej. FX) se dejan como están.
-     */
-    fun syncUiFromRaw(raw: Map<String, Float>) {
-        for ((name, v) in raw) {
-            if (!v.isFinite()) continue
-            val ui: Float? = when {
-                name == "volume" -> kotlin.math.sqrt(v.coerceAtLeast(0f) / SYNTH_VOLUME_MAX)
-                uiIdenticalRegex.matches(name) -> v
-                uiSignedRegex.matches(name) -> ((v + 1f) / 2f).coerceIn(0f, 1f)
-                uiWaveFrameRegex.matches(name) -> (v / 256f).coerceIn(0f, 1f)
-                uiUnisonDetuneRegex.matches(name) -> (v / 10f).coerceIn(0f, 1f)
-                filterCutoffDestRegex.matches(name) -> {
-                    val hz = 440.0 * 2.0.pow((v - 69.0) / 12.0)
-                    (kotlin.math.ln(hz / 8.0) / kotlin.math.ln(22050.0 / 8.0)).toFloat().coerceIn(0f, 1f)
-                }
-                uiFilterDriveRegex.matches(name) -> (v / 20f).coerceIn(0f, 1f)
-                uiFilterBlendRegex.matches(name) -> (v / 2f).coerceIn(0f, 1f)
-                uiFormantTransposeRegex.matches(name) -> ((v + 12f) / 24f).coerceIn(0f, 1f)
-                uiBlendTransposeRegex.matches(name) -> (v / 84f).coerceIn(0f, 1f)
-                uiEnvTimeRegex.matches(name) -> (v / ENV_TIME_MAX).coerceIn(0f, 1f).pow(0.8f)
-                uiLogFrequencyRegex.matches(name) -> ((v + 7f) / 16f).coerceIn(0f, 1f)
-                uiFadeDelayRegex.matches(name) -> (v / 4f).coerceIn(0f, 1f)
-                else -> null
-            }
-            if (ui != null && ui.isFinite()) values[name] = ui
-        }
-        // Resonancia (en Comb con estilo % 3 == 0 el motor guarda 0.5 + 0.5 × res).
-        for (f in 1..2) {
-            val res = raw["filter_${f}_resonance"] ?: continue
-            val comb = (raw["filter_${f}_model"]?.roundToInt() ?: 0) == 6 &&
-                (raw["filter_${f}_style"]?.roundToInt() ?: 0) % 3 == 0
-            values["filter_${f}_resonance"] = (if (comb) (res - 0.5f) * 2f else res).coerceIn(0f, 1f)
-            // Chip de pendiente: (modelo, estilo, blend) → FilterSlope.
-            val model = raw["filter_${f}_model"]?.roundToInt() ?: 0
-            val style = raw["filter_${f}_style"]?.roundToInt() ?: 0
-            val blendUi = (raw["filter_${f}_blend"] ?: 0f) / 2f
-            val slope = FilterSlope.values().firstOrNull {
-                it.model == model && it.style == style && kotlin.math.abs(it.presetBlend - blendUi) < 0.01f
-            } ?: FilterSlope.LOW12
-            values["filter_${f}_slope_ui"] = slope.ordinal.toFloat()
-        }
-        // Curvas de envolvente: raw = -17.5 × (ui - 0.5) + offset del ENV 1.
-        for (e in 1..6) for (stage in listOf("attack", "decay", "release")) {
-            val key = "env_${e}_${stage}_power"
-            val power = raw[key] ?: continue
-            val offset = if (e == 1) (if (stage == "attack") 3f else 2f) else 0f
-            values[key] = (0.5f - (power - offset) / 17.5f).coerceIn(0f, 1f)
-        }
-        // AMT de distorsión: inversa de warpAmountCurve según el tipo del oscilador.
-        for (o in 1..3) {
-            val amount = raw["osc_${o}_distortion_amount"] ?: continue
-            val type = curveDistType(o, raw["osc_${o}_distortion_type"]?.roundToInt() ?: 0)
-            val s = kotlin.math.sign(amount)
-            val a = kotlin.math.abs(amount)
-            val inv = when (type) {
-                0 -> 0f
-                1, 2 -> a / 1.3f
-                7 -> a.pow(1f / 1.5f)
-                9 -> a.pow(1f / 0.8f)
-                8 -> a / 1.5f
-                else -> a
-            }
-            values["osc_${o}_distortion_amount"] = s * inv.coerceIn(0f, 1f)
-        }
-    }
-
     fun resetToInit() {
         armedSource = null
         engine.resetToInit()
@@ -679,6 +577,153 @@ class SynthState(val engine: SynthEngine) {
         modsByDest = emptyMap()
         sampleName = ""
         noiseFailed = false
+    }
+
+    // ───────────────────────── Compatibilidad con PresetBrowserDialog.kt ─────────────────────────
+    // Solo tocan los valores de pantalla (`values`); no envían nada al motor ni cambian ninguna escala.
+
+    /** Foto de los valores de UI (escala de pantalla, no del motor) para guardarla dentro del preset. */
+    fun uiSnapshot(): Map<String, Float> {
+        val out = LinkedHashMap<String, Float>()
+        for ((key, v) in values) if (v.isFinite()) out[key] = v
+        return out
+    }
+
+    /** Restaura una foto guardada por [uiSnapshot]. Solo UI: no llega al motor (los crudos ya se enviaron). */
+    fun restoreUi(saved: Map<String, Float>) {
+        for ((key, v) in saved) if (v.isFinite()) values[key] = v
+    }
+
+    /**
+     * Inversa de las escalas que usan los controles de este archivo: convierte valores CRUDOS del motor
+     * (como los que trae un .vital) a la escala de pantalla de cada perilla. Solo toca la UI.
+     * Las claves ausentes en [raw] y las que no pertenecen a este archivo quedan como están.
+     */
+    fun syncUiFromRaw(raw: Map<String, Float>) {
+        fun rv(key: String): Float? = raw[key]?.takeIf { it.isFinite() }
+        fun put(key: String, ui: Float) {
+            if (ui.isFinite()) values[key] = ui
+        }
+        fun putInt(key: String) {
+            rv(key)?.let { put(key, it.roundToInt().toFloat()) }
+        }
+        fun putLinear(key: String) {
+            rv(key)?.let { put(key, it.coerceIn(0f, 1f)) }
+        }
+        fun putBipolar(key: String) {   // ui × 2 − 1 = raw
+            rv(key)?.let { put(key, ((it + 1f) / 2f).coerceIn(0f, 1f)) }
+        }
+        fun putScaled(key: String, divisor: Float) {   // ui × divisor = raw
+            rv(key)?.let { put(key, (it / divisor).coerceIn(0f, 1f)) }
+        }
+        fun putLog2Rate(key: String) {   // ui × 16 − 7 = log2(Hz)
+            rv(key)?.let { put(key, ((it + 7f) / 16f).coerceIn(0f, 1f)) }
+        }
+
+        // Osciladores
+        for (n in 1..3) {
+            fun k(suffix: String) = "osc_${n}_$suffix"
+            for (suffix in listOf(
+                "on", "destination", "transpose", "waveform", "unison_voices", "spectral_morph_type", "distortion_type",
+            )) putInt(k(suffix))
+            putLinear(k("level"))
+            putBipolar(k("pan"))
+            putBipolar(k("tune"))
+            putScaled(k("wave_frame"), 256f)        // waveFrameRaw: ui × 256
+            putScaled(k("unison_detune"), 10f)      // unisonDetuneRaw: ui × 10
+            putLinear(k("unison_blend"))
+            putLinear(k("phase"))
+            putLinear(k("spectral_morph_amount"))
+            // Inversa de warpAmountCurve según el tipo de distorsión efectivo (con tipo 0 el motor siempre recibe 0).
+            rv(k("distortion_amount"))?.let { amount ->
+                val type = curveDistType(n, rv(k("distortion_type"))?.roundToInt() ?: i(k("distortion_type"), 0))
+                if (type == 0) return@let
+                val a = abs(amount).coerceIn(0f, 1f)
+                val ui = when (type) {
+                    1, 2 -> (a / 1.3f).coerceAtMost(1f)
+                    7 -> a.pow(1f / 1.5f)
+                    9 -> a.pow(1f / 0.8f)
+                    8 -> (a / 1.5f).coerceAtMost(1f)
+                    else -> a
+                }
+                put(k("distortion_amount"), kotlin.math.sign(amount) * ui)
+            }
+        }
+
+        // Sampler
+        for (key in listOf("sample_on", "sample_loop", "sample_transpose", "sample_destination")) putInt(key)
+        putLinear("sample_level")
+        putBipolar("sample_pan")
+
+        // Filtros
+        for (n in 1..2) {
+            fun k(suffix: String) = "filter_${n}_$suffix"
+            for (suffix in listOf("on", "model", "style")) putInt(k(suffix))
+            if (n == 2) putInt("filter_2_filter_input")
+            val model = rv(k("model"))?.roundToInt() ?: i(k("model"), 0)
+            val style = rv(k("style"))?.roundToInt() ?: i(k("style"), 0)
+            // Inversa de cutoffNote: nota MIDI → Hz → posición logarítmica 8 Hz … 22.05 kHz.
+            rv(k("cutoff"))?.let { note ->
+                val hz = 440.0 * 2.0.pow((note.toDouble() - 69.0) / 12.0)
+                val knob = kotlin.math.ln(hz / 8.0) / kotlin.math.ln(22050.0 / 8.0)
+                put(k("cutoff"), knob.toFloat().coerceIn(0f, 1f))
+            }
+            // Inversa de filterResonanceRaw: en Comb con estilo % 3 == 0 el crudo es 0.5 + 0.5 × res.
+            rv(k("resonance"))?.let { res ->
+                val ui = if (model == 6 && style % 3 == 0) (res - 0.5f) / 0.5f else res
+                put(k("resonance"), ui.coerceIn(0f, 1f))
+            }
+            putScaled(k("drive"), 20f)              // ui × 20
+            putScaled(k("blend"), 2f)               // filterBlendRaw: ui × 2
+            putLinear(k("mix"))
+            putBipolar(k("keytrack"))
+            rv(k("formant_transpose"))?.let { put(k("formant_transpose"), ((it + 12f) / 24f).coerceIn(0f, 1f)) }
+            putScaled(k("blend_transpose"), 84f)    // ui × 84
+            // Chip de pendiente: solo cuando (modelo, estilo, blend) coincide con una de las pendientes de FilterSlope.
+            rv(k("blend"))?.let { blendRaw ->
+                if (model == 0 || model == 2) {
+                    val blendUi = (blendRaw / 2f).coerceIn(0f, 1f)
+                    FilterSlope.values()
+                        .lastOrNull { it.model == model && it.style == style && abs(it.presetBlend - blendUi) < 0.01f }
+                        ?.let { put(k("slope_ui"), it.ordinal.toFloat()) }
+                }
+            }
+        }
+
+        // Macros
+        for (n in 1..4) putLinear("macro_control_$n")
+
+        // Envolventes: inversas de pow(1.25) con ENV_TIME_MAX y de la curva -17.5 × (ui − 0.5) (+ offsets de ENV 1)
+        for (n in 1..6) {
+            fun k(stage: String) = "env_${n}_$stage"
+            fun timeUi(rawTime: Float): Float = (rawTime.coerceAtLeast(0f) / ENV_TIME_MAX).coerceIn(0f, 1f).pow(1f / 1.25f)
+            fun curveUi(rawPower: Float, offset: Float): Float = (0.5f - (rawPower - offset) / 17.5f).coerceIn(0f, 1f)
+            for (stage in listOf("attack", "hold", "decay", "release")) {
+                rv(k(stage))?.let { put(k(stage), timeUi(it)) }
+            }
+            putLinear(k("sustain"))
+            rv(k("attack_power"))?.let { put(k("attack_power"), curveUi(it, if (n == 1) 3f else 0f)) }
+            rv(k("decay_power"))?.let { put(k("decay_power"), curveUi(it, if (n == 1) 2f else 0f)) }
+            rv(k("release_power"))?.let { put(k("release_power"), curveUi(it, if (n == 1) 2f else 0f)) }
+        }
+
+        // LFOs
+        for (n in 1..8) {
+            fun k(suffix: String) = "lfo_${n}_$suffix"
+            for (suffix in listOf("smooth_mode", "sync", "tempo", "sync_type")) putInt(k(suffix))
+            putLog2Rate(k("frequency"))
+            putLinear(k("phase"))
+            putLinear(k("amount"))
+            putScaled(k("fade_time"), 4f)           // ui × 4
+            putScaled(k("delay_time"), 4f)          // ui × 4
+        }
+
+        // Random
+        for (n in 1..4) {
+            fun k(suffix: String) = "random_${n}_$suffix"
+            for (suffix in listOf("style", "sync", "tempo", "stereo")) putInt(k(suffix))
+            putLog2Rate(k("frequency"))
+        }
     }
 }
 
@@ -1507,16 +1552,6 @@ private object EmbeddedWavetables {
         lock.withLock { VitalNativeExt.applyTable(osc, table.flat, table.frames) }
     }
 }
-
-/** Recarga una wavetable embebida por su nombre (para restaurar presets). false si no existe / falla. */
-internal suspend fun loadEmbeddedWavetableByLabel(ctx: Context, osc: Int, label: String): Boolean {
-    val wt = embeddedWavetables.firstOrNull { it.label == label } ?: return false
-    return EmbeddedWavetables.load(ctx, osc, wt)
-}
-
-/** Forma nativa de respaldo (índice de osc_N_waveform) de una wavetable embebida, o null. */
-internal fun embeddedWavetableFallback(label: String): Int? =
-    embeddedWavetables.firstOrNull { it.label == label }?.fallbackWaveform
 
 @Composable
 private fun WtMenuHeader(text: String) {
