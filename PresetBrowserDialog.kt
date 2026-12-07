@@ -1,5 +1,6 @@
 package com.vitalsynth
 
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +25,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -41,53 +45,138 @@ private data class BrowserPreset(
 private val presetFolders = listOf("ALL", "FAVORITES", "INIT", "USER", "FACTORY")
 private val presetStyles = listOf("BASS", "LEAD", "KEYS", "PAD", "PERC", "SEQ", "SFX", "TEMPLATE")
 
-private val ALL_VITAL_PARAMS = listOf(
-    "osc_1_level", "osc_1_pan", "osc_1_transpose", "osc_1_tune", "osc_1_detune", "osc_1_phase", "osc_1_random_phase", "osc_1_distortion_type", "osc_1_distortion_amount", "osc_1_wavetable_position", "osc_1_spectral_unison", "osc_1_unison_detune", "osc_1_unison_voices", "osc_1_harmonic_spread",
-    "osc_2_level", "osc_2_pan", "osc_2_transpose", "osc_2_tune", "osc_2_detune", "osc_2_phase", "osc_2_random_phase", "osc_2_distortion_type", "osc_2_distortion_amount", "osc_2_wavetable_position", "osc_2_spectral_unison", "osc_2_unison_detune", "osc_2_unison_voices", "osc_2_harmonic_spread",
-    "osc_3_level", "osc_3_pan", "osc_3_transpose", "osc_3_tune", "osc_3_detune", "osc_3_phase", "osc_3_random_phase", "osc_3_distortion_type", "osc_3_distortion_amount", "osc_3_wavetable_position", "osc_3_spectral_unison", "osc_3_unison_detune", "osc_3_unison_voices", "osc_3_harmonic_spread",
-    "filter_1_cutoff", "filter_1_resonance", "filter_1_drive", "filter_1_mix", "filter_1_model", "filter_1_aux", "filter_2_cutoff", "filter_2_resonance", "filter_2_drive", "filter_2_mix", "filter_2_model", "filter_2_aux",
-    "env_1_attack", "env_1_decay", "env_1_sustain", "env_1_release", "env_2_attack", "env_2_decay", "env_2_sustain", "env_2_release", "env_3_attack", "env_3_decay", "env_3_sustain", "env_3_release", "env_4_attack", "env_4_decay", "env_4_sustain", "env_4_release", "env_5_attack", "env_5_decay", "env_5_sustain", "env_5_release", "env_6_attack", "env_6_decay", "env_6_sustain", "env_6_release",
-    "lfo_1_delay", "lfo_1_fade", "lfo_1_frequency", "lfo_1_smooth", "lfo_2_delay", "lfo_2_fade", "lfo_2_frequency", "lfo_2_smooth", "lfo_3_delay", "lfo_3_fade", "lfo_3_frequency", "lfo_3_smooth", "lfo_4_delay", "lfo_4_fade", "lfo_4_frequency", "lfo_4_smooth", "lfo_5_delay", "lfo_5_fade", "lfo_5_frequency", "lfo_5_smooth", "lfo_6_delay", "lfo_6_fade", "lfo_6_frequency", "lfo_6_smooth", "lfo_7_delay", "lfo_7_fade", "lfo_7_frequency", "lfo_7_smooth", "lfo_8_delay", "lfo_8_fade", "lfo_8_frequency", "lfo_8_smooth",
-    "random_1_smooth", "random_1_rate", "random_2_smooth", "random_2_rate", "random_3_smooth", "random_3_rate", "random_4_smooth", "random_4_rate",
-    "sample_level", "sample_pitch", "sample_fine", "sample_pan", "sample_phase", "sample_keytrack", "sample_random_phase", "sample_loop", "sample_destination", "sample_on",
-    "chorus_mix", "chorus_time", "chorus_feedback", "chorus_rate", "chorus_depth", "compressor_mix", "compressor_attack", "compressor_release", "compressor_threshold", "compressor_ratio", "compressor_gain", "delay_mix", "delay_time", "delay_feedback", "delay_filter", "distortion_mix", "distortion_drive", "distortion_type", "eq_low", "eq_mid", "eq_high", "eq_mix", "filter_fx_cutoff", "filter_fx_resonance", "filter_fx_mix", "flanger_mix", "flanger_time", "flanger_feedback", "flanger_rate", "flanger_depth", "phaser_mix", "phaser_frequency", "phaser_feedback", "phaser_rate", "phaser_depth", "reverb_mix", "reverb_time", "reverb_pre_delay", "reverb_size", "reverb_damping", "volume", "polyphony", "legato", "portamento_time", "oversampling"
-)
+private const val PRESET_FORMAT = 2
+
+private fun isModSlotParam(name: String) = name.startsWith("modulation_")
 
 /**
- * Extensión compatible con la API SynthEngine entregada en el proyecto.
- *
- * La versión adjunta de VitalEngineWrapper todavía no expone una carga integral
- * de presets .vital. Este fallback aplica los parámetros numéricos de settings.
- * Para restaurar también LFOs y modulaciones, hay que conectar aquí los métodos
- * JNI loadModulationsAndLFOsFromPresetJSON que ya existen en jni_bridge.cpp.
+ * Formato 2: valores CRUDOS del motor (lo que el motor entiende) + snapshot de la UI +
+ * forma de los LFOs + modulaciones del motor + nombres de wavetables.
+ * Antes se guardaba synth.f(key) (escala de UI, o 0 si la clave no existe en la UI) y al cargar
+ * se enviaba al motor como si fuera crudo: cutoff 0.75 como nota MIDI, polyphony 0 = sin voces.
  */
-fun SynthEngine.loadPresetFromJSON(json: String): Boolean {
+fun SynthState.presetToJSON(name: String): JSONObject {
+    val settings = JSONObject()
+    engine.parameterNames().forEach { key ->
+        if (isModSlotParam(key)) return@forEach
+        val v = runCatching { engine.getRawParam(key) }.getOrDefault(Float.NaN)
+        if (v.isFinite()) settings.put(key, v.toDouble())
+    }
+    val ui = JSONObject()
+    uiSnapshot().forEach { (k, v) -> if (v.isFinite()) ui.put(k, v.toDouble()) }
+    val lfos = JSONArray()
+    for (i in 0 until 8) lfos.put(engine.lfoStateJson(i) ?: "")
+    val mods = runCatching { JSONArray(engine.listModulationsJSON()) }.getOrDefault(JSONArray())
+    val wts = JSONArray()
+    for (i in 0 until 3) wts.put(wavetableNames.getOrNull(i) ?: "")
+    return JSONObject().apply {
+        put("format", PRESET_FORMAT)
+        put("name", name)
+        put("author", "")
+        put("comments", "")
+        put("settings", settings)
+        put("ui", ui)
+        put("lfo_states", lfos)
+        put("engine_modulations", mods)
+        put("wavetables", wts)
+    }
+}
+
+/** Devuelve null si cargó bien, o el mensaje de error. */
+suspend fun SynthState.loadPresetFromJSON(context: Context, json: String): String? {
     return try {
         val root = JSONObject(json)
         val settings = root.optJSONObject("settings") ?: root
+        val isOwn = root.optInt("format", 1) >= PRESET_FORMAT
+        if (!isOwn && root.optJSONArray("modulations") != null) {
+            // formato viejo propio (valores en escala UI): no es seguro cargarlo
+            return "Preset en formato viejo: cargalo con el sonido original y volvé a guardarlo"
+        }
+
+        val raw = LinkedHashMap<String, Float>()
         val keys = settings.keys()
         while (keys.hasNext()) {
             val key = keys.next()
-            val value = settings.opt(key)
-            when (value) {
-                is Number -> setParam(key, value.toFloat())
-                is Boolean -> setParam(key, if (value) 1f else 0f)
+            if (isModSlotParam(key)) continue
+            val n = when (val v = settings.opt(key)) {
+                is Number -> v.toFloat()
+                is Boolean -> if (v) 1f else 0f
+                else -> null
+            } ?: continue
+            if (!n.isFinite()) continue
+            if (key == "polyphony" && n < 1f) continue
+            raw[key] = n
+        }
+        val savedUi = HashMap<String, Float>()
+        root.optJSONObject("ui")?.let { u ->
+            u.keys().forEach { k -> u.optDouble(k).toFloat().takeIf { it.isFinite() }?.let { savedUi[k] = it } }
+        }
+
+        engine.allNotesOff()
+        resetToInit()
+
+        // Wavetables
+        val wts = root.optJSONArray("wavetables")
+        for (i in 0 until 3) {
+            val label = wts?.optString(i, "").orEmpty()
+            if (label.isBlank()) continue
+            val ok = loadEmbeddedWavetableByLabel(context, i + 1, label)
+            if (ok) {
+                wavetableNames[i] = label
+            } else {
+                embeddedWavetableFallback(label)?.let { engine.setParam("osc_${i + 1}_waveform", it.toFloat()) }
+                wavetableNames[i] = label
+            }
+        }
+        for (i in 1..3) {
+            if ((wavetableNames.getOrNull(i - 1) ?: "").isBlank()) {
+                savedUi["osc_${i}_waveform"]?.let { engine.setParam("osc_${i}_waveform", it.roundToInt().toFloat()) }
             }
         }
 
-        // Restore active modulation routings after the base parameter values.
-        root.optJSONArray("modulations")?.let { modulations ->
-            for (i in 0 until modulations.length()) {
-                val modulation = modulations.optJSONObject(i) ?: continue
-                val source = modulation.optString("source")
-                val destination = modulation.optString("destination")
-                if (source.isBlank() || destination.isBlank()) continue
-                setModulation(source, destination, engineModAmount(modulation.optDouble("amount", 0.0).toFloat(), destination))
+        // Valores crudos directo al motor
+        raw.forEach { (k, v) -> engine.setRawParam(k, v) }
+
+        // Formas de LFO
+        root.optJSONArray("lfo_states")?.let { arr ->
+            for (i in 0 until minOf(8, arr.length())) {
+                val s = arr.optString(i, "")
+                if (s.isNotBlank()) engine.applyLfoStateJson(i, s)
             }
         }
-        true
-    } catch (_: Throwable) {
-        false
+
+        // UI: inverso de los mapeos y luego snapshot guardado (prevalece)
+        syncUiFromRaw(raw)
+        restoreUi(savedUi)
+
+        // Destinos de LFO rápidos
+        for (n in 1..8) {
+            val target = savedUi["lfo_${n}_target"]?.roundToInt() ?: continue
+            if (target <= 0) continue
+            engine.setParam("lfo_${n}_amount", f("lfo_${n}_amount", if (n == 1) 0.3f else 0f))
+            engine.setLfoTarget(n - 1, target)
+        }
+
+        // Modulaciones
+        val own = root.optJSONArray("engine_modulations")
+        if (own != null) {
+            for (i in 0 until own.length()) {
+                val m = own.optJSONObject(i) ?: continue
+                val s = m.optString("source"); val d = m.optString("destination")
+                if (s.isBlank() || d.isBlank()) continue
+                engine.restoreModulation(
+                    s, d, m.optDouble("amount", 0.0).toFloat(),
+                    m.optBoolean("bipolar", false), m.optBoolean("stereo", false),
+                    m.optBoolean("bypass", false), m.optDouble("power", 0.0).toFloat()
+                )
+            }
+        } else {
+            engine.loadPresetModulationsAndLfos(json)
+        }
+        applyEngineModulations(engine.listModulationsJSON())
+        null
+    } catch (t: Throwable) {
+        t.message ?: t.javaClass.simpleName
     }
 }
 
@@ -98,6 +187,7 @@ fun PresetBrowserDialog(
 ) {
     val context = LocalContext.current
     val synth = LocalSynth.current
+    val scope = rememberCoroutineScope()
     val presetDir = remember { File(context.filesDir, "presets").apply { mkdirs() } }
 
     var folder by remember { mutableStateOf("ALL") }
@@ -357,14 +447,16 @@ fun PresetBrowserDialog(
                             modifier = Modifier.fillMaxWidth(), size = 10f, padV = 9.dp,
                             onClick = {
                                 selected?.let { preset ->
-                                    val ok = runCatching {
-                                        synth.engine.loadPresetFromJSON(preset.file.readText())
-                                    }.getOrDefault(false)
-                                    if (ok) {
-                                        synth.patchName = preset.name
-                                        status = "LOADED: ${preset.name}"
-                                        onDismiss()
-                                    } else status = "ERROR AL CARGAR PRESET"
+                                    scope.launch {
+                                        val error = runCatching {
+                                            synth.loadPresetFromJSON(context, preset.file.readText())
+                                        }.getOrElse { it.message ?: "error" }
+                                        if (error == null) {
+                                            synth.patchName = preset.name
+                                            status = "LOADED: ${preset.name}"
+                                            onDismiss()
+                                        } else status = "ERROR AL CARGAR: $error"
+                                    }
                                 }
                             }
                         )
@@ -399,35 +491,15 @@ fun PresetBrowserDialog(
             confirmButton = {
                 Chip("SAVE", true, VC.accent, onClick = {
                     val clean = presetName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                    if (clean.isNotEmpty()) {
-                        val settings = JSONObject()
-                        ALL_VITAL_PARAMS.forEach { key ->
-                            settings.put(key, synth.f(key))
-                        }
-
-                        val modulations = org.json.JSONArray()
-                        synth.modsByDest.values.flatten().forEach { modulation ->
-                            modulations.put(JSONObject().apply {
-                                put("source", modulation.source)
-                                put("destination", modulation.destination)
-                                put("amount", modulation.amount)
-                            })
-                        }
-
-                        val json = JSONObject().apply {
-                            put("name", clean)
-                            put("author", "")
-                            put("comments", "")
-                            put("settings", settings)
-                            put("modulations", modulations)
-                        }
+                    if (clean.isNotEmpty()) runCatching {
                         val file = File(presetDir, "$clean.vital")
-                        file.writeText(json.toString(2))
+                        file.writeText(synth.presetToJSON(clean).toString(2))
+                        synth.patchName = clean
                         status = "SAVED: $clean"
                         saveDialog = false
                         refresh()
                         selected = presets.firstOrNull { it.file == file } ?: readPreset(file)
-                    }
+                    }.onFailure { status = "ERROR AL GUARDAR: ${it.message ?: "desconocido"}" }
                 })
             },
             dismissButton = {

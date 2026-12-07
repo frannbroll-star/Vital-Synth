@@ -214,6 +214,23 @@ class VitalEngineWrapper {
     fun initLfoShape(lfo: Int, shape: Int, unused: Boolean = false): Boolean =
         if (isReady) initLfoShape(lfo, shape) else false
 
+    // ── Presets: lectura/escritura del estado completo del motor ──
+
+    /** Nombres de TODOS los controles del motor (parámetros crudos de Vital). */
+    fun parameterNames(): List<String> =
+        if (isReady) try { allParameterNames().toList() } catch (e: Throwable) { emptyList() } else emptyList()
+
+    /** Estado JSON de la forma del LFO [index] (0-based), o null. */
+    fun lfoStateJson(index: Int): String? =
+        if (isReady) try { getLfoStateJSON(index)?.toString(Charsets.UTF_8) } catch (e: Throwable) { null } else null
+
+    fun applyLfoStateJson(index: Int, json: String): Boolean =
+        if (isReady) try { setLfoStateJSON(index, json.toByteArray(Charsets.UTF_8)) } catch (e: Throwable) { false } else false
+
+    /** Para un .vital real: carga "lfos" y "modulations" (con amount/bipolar/stereo/bypass/power por slot). */
+    fun loadPresetModulationsAndLfos(json: String): Boolean =
+        if (isReady) try { loadModulationsAndLFOsFromPresetJSON(json.toByteArray(Charsets.UTF_8)) } catch (e: Throwable) { false } else false
+
     fun connectModulation(source: String, dest: String, amount: Float, unused: Boolean = false): Boolean =
         if (isReady) connectModulation(source, dest, amount) else false
 
@@ -362,6 +379,10 @@ class VitalEngineWrapper {
     private external fun setParameter(name: String, value: Float)
     private external fun getParameter(name: String): Float
     private external fun resetToInit()
+    private external fun allParameterNames(): Array<String>
+    private external fun getLfoStateJSON(lfo: Int): ByteArray?
+    private external fun setLfoStateJSON(lfo: Int, data: ByteArray): Boolean
+    private external fun loadModulationsAndLFOsFromPresetJSON(json: ByteArray): Boolean
     private external fun loadDefaultWavetables()
     private external fun loadWavetableFromJSON(json: ByteArray, osc: Int): Boolean
     private external fun loadWavetableFromSamples(samples: FloatArray, sampleRate: Int, osc: Int): Boolean

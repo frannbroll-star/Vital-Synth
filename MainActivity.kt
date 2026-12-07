@@ -115,6 +115,22 @@ interface SynthEngine {
     /** true si la grabación .wav arrancó. */
     fun startRecording(): Boolean = false
     fun stopRecording() {}
+
+    // ── Presets: acceso al estado CRUDO del motor (sin las conversiones de la UI) ──
+    /** Nombres de todos los controles del motor. */
+    fun parameterNames(): List<String> = emptyList()
+    fun getRawParam(name: String): Float = 0f
+    fun setRawParam(name: String, value: Float) {}
+    /** Forma del LFO [index] (0-based) como JSON. */
+    fun lfoStateJson(index: Int): String? = null
+    fun applyLfoStateJson(index: Int, json: String): Boolean = false
+    /** Reconecta una modulación con todos sus atributos (amount crudo del motor, power ±1). */
+    fun restoreModulation(
+        source: String, destination: String, amount: Float,
+        bipolar: Boolean, stereo: Boolean, bypass: Boolean, power: Float,
+    ) {}
+    /** .vital real: carga LFOs y modulaciones del JSON completo del preset. */
+    fun loadPresetModulationsAndLfos(json: String): Boolean = false
 }
 
 fun proceduralWavetable(shape: Int, points: Int = 256): FloatArray = FloatArray(points) { i ->
@@ -187,8 +203,37 @@ class WrapperSynthEngine(
         wrapper.setParameter(name, raw)
     }
     override fun getParam(name: String): Float {
-        val raw = wrapper.getParameter(name)
+        // Lectura pura y tolerante: nombres desconocidos o valores no finitos devuelven 0 (nunca lanzan).
+        val raw = try { wrapper.getParameter(name) } catch (_: Throwable) { 0f }
+        if (!raw.isFinite()) return 0f
         return if (name == "volume") kotlin.math.sqrt(raw.coerceAtLeast(0f) / VOLUME_MAX) else raw
+    }
+
+    override fun parameterNames(): List<String> = wrapper.parameterNames()
+
+    override fun getRawParam(name: String): Float {
+        val raw = try { wrapper.getParameter(name) } catch (_: Throwable) { 0f }
+        return if (raw.isFinite()) raw else 0f
+    }
+
+    override fun setRawParam(name: String, value: Float) {
+        if (value.isFinite()) wrapper.setParameter(name, value)
+    }
+
+    override fun lfoStateJson(index: Int): String? = wrapper.lfoStateJson(index)
+    override fun applyLfoStateJson(index: Int, json: String): Boolean = wrapper.applyLfoStateJson(index, json)
+    override fun loadPresetModulationsAndLfos(json: String): Boolean = wrapper.loadPresetModulationsAndLfos(json)
+
+    override fun restoreModulation(
+        source: String, destination: String, amount: Float,
+        bipolar: Boolean, stereo: Boolean, bypass: Boolean, power: Float,
+    ) {
+        if (!wrapper.connectModulation(source, destination, amount)) return
+        wrapper.setModulationAmount(source, destination, amount)
+        wrapper.setModulationBipolar(bipolar, source, destination)
+        wrapper.setModulationStereo(stereo, source, destination)
+        wrapper.setModulationBypass(bypass, source, destination)
+        wrapper.setModulationPower(power, source, destination)
     }
 
     override fun noteOn(note: Int, velocity: Float) = wrapper.noteOn(note, velocity)
