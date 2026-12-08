@@ -577,6 +577,8 @@ class SynthState(val engine: SynthEngine) {
         modsByDest = emptyMap()
         sampleName = ""
         noiseFailed = false
+        sampleDisplay = FloatArray(0)
+        for (i in wavetableNames.indices) WavetableCache.invalidate(i)   // redibuja las tablas que dejó INIT
     }
 
     // ───────────────────────── Compatibilidad con PresetBrowserDialog.kt ─────────────────────────
@@ -1347,6 +1349,12 @@ fun WavetableView(waveShape: Int, color: Color, modifier: Modifier = Modifier) {
  * Lo invalida WavetableEditorDialog tras cada commit (WavetableCache.invalidate(osc), osc = 0…2);
  * las vistas de OSC observan [version] y vuelven a leer VitalNativeExt.fetchTable(osc).
  */
+/**
+ * Un único candado para TODO acceso nativo a tablas (applyTable y fetchTable): antes cada uno iba por su lado y,
+ * al elegir una tabla, la lectura de miniaturas se solapaba con la escritura en el motor.
+ */
+private val wavetableNativeLock = Mutex()
+
 object WavetableCache {
     private const val MAX_SLICES = 8
     private val versions = mutableStateListOf(0, 0, 0)
@@ -1364,10 +1372,17 @@ object WavetableCache {
     /** Lee la tabla del motor y rehace los cortes. false si el motor aún no tiene tabla. */
     suspend fun load(osc: Int): Boolean {
         if (osc !in 0..2) return false
-        val built = withContext(Dispatchers.Default) {
-            val flat = VitalNativeExt.fetchTable(osc) ?: return@withContext null
-            buildSlices(flat)
-        } ?: return false
+        val built: List<FloatArray>? = try {
+            withContext(Dispatchers.Default) {
+                val flat = wavetableNativeLock.withLock { VitalNativeExt.fetchTable(osc) }
+                if (flat == null || flat.size < WT_SIZE) null else buildSlices(flat)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (built == null) return false
         slices[osc] = built
         return true
     }
@@ -1528,8 +1543,6 @@ private fun parseVitalTable(bytes: ByteArray): ParsedTable? {
 }
 
 private object EmbeddedWavetables {
-    private val lock = Mutex()
-
     private fun readBytes(ctx: Context, file: String): ByteArray? {
         val names = listOf(file, file.replace(' ', '_')).distinct()
         val dir = File(ctx.filesDir, "Wavetables")
@@ -1552,7 +1565,7 @@ private object EmbeddedWavetables {
     suspend fun load(ctx: Context, osc: Int, wt: EmbeddedWt): Boolean = withContext(Dispatchers.Default) {
         val bytes = readBytes(ctx.applicationContext, wt.file) ?: return@withContext false
         val table = parseVitalTable(bytes) ?: return@withContext false
-        lock.withLock { VitalNativeExt.applyTable(osc, table.flat, table.frames) }
+        wavetableNativeLock.withLock { VitalNativeExt.applyTable(osc, table.flat, table.frames) }
     }
 }
 
@@ -1881,6 +1894,9 @@ fun OscillatorSection(n: Int) {
                 s.setB("osc_3_on", true)
                 s.setF("osc_3_level", 0f)
                 s.setI("osc_3_destination", 3)
+                // mapping.py: el sub arranca siempre en la misma fase (phase 0, random_phase 0).
+                s.setF("osc_3_phase", 0f)
+                s.setF("osc_3_random_phase", 0f)
                 ensureOsc3BasicShapes()
             }
         }
@@ -1895,6 +1911,7 @@ fun OscillatorSection(n: Int) {
     var editing by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf(false) }
+    val loadJob = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
 
     // 0..3 = formas base · 4.. = .vitaltable embebidas · -1 = tabla importada con otro nombre
     val selected = if (wtName.isEmpty()) {
@@ -1909,13 +1926,20 @@ fun OscillatorSection(n: Int) {
         val i = idx.coerceIn(0, waveNames.size + embeddedWavetables.size - 1)
         menuOpen = false
         loadError = false
+        loadJob[0]?.cancel()   // una sola carga en vuelo: gana la última elección
         if (i < waveNames.size) {
-            s.wavetableNames[n - 1] = ""
-            s.setI(k("waveform"), i)
-            WavetableCache.invalidate(n - 1)
+            // Cancelar no interrumpe un applyTable ya en marcha: sin el candado, esa carga podía terminar
+            // después y dejar en el motor una tabla distinta de la forma que muestra la pantalla.
+            loadJob[0] = scope.launch {
+                wavetableNativeLock.withLock {
+                    s.wavetableNames[n - 1] = ""
+                    s.setI(k("waveform"), i)
+                }
+                WavetableCache.invalidate(n - 1)
+            }
         } else {
             val wt = embeddedWavetables[i - waveNames.size]
-            scope.launch {
+            loadJob[0] = scope.launch {
                 val ok = EmbeddedWavetables.load(ctx, n - 1, wt)
                 val fb = wt.fallbackWaveform
                 if (ok) {
@@ -2038,10 +2062,14 @@ fun OscillatorSection(n: Int) {
                         Chevron(0, VC.labelText, boxSize = 9.dp)
                     }
                     Box(
-                        Modifier.weight(1f).height(22.dp).tap { menuOpen = true },
+                        Modifier.weight(1f).height(22.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            Modifier.fillMaxSize().tap { menuOpen = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                        ) {
                             Txt(shownName, 9f, if (loadError) VC.rec else VC.bodyText, FontWeight.SemiBold)
                             Chevron(3, VC.labelText, boxSize = 7.dp)
                         }
@@ -2180,7 +2208,13 @@ fun OscillatorSection(n: Int) {
                 Spacer(Modifier.height(4.dp))
                 TypeBrowser(distortionNames(n), distortionType, VC.gold) { distType ->
                     s.setDistortionType(n, distType)
-                    if (distType == 9) s.setB("sample_on", true)
+                    // FM <- SMP: si el sampler estaba apagado se enciende como modulador silencioso (nivel 0, a FX), igual
+                    // que OSC 3. Si no, su ruido se suma a la mezcla y queda sonando aunque solo se pase por este tipo.
+                    if (distType == 9 && !s.b("sample_on")) {
+                        s.setB("sample_on", true)
+                        s.setF("sample_level", 0f)
+                        s.setI("sample_destination", 3)
+                    }
                     if (distType in 7..9 && s.f(k("distortion_amount"), 0.5f) == 0.5f) {
                         s.setF(k("distortion_amount"), 0f)
                         s.resendMods(k("distortion_amount"))
@@ -2196,7 +2230,8 @@ fun OscillatorSection(n: Int) {
                             val frame = listOf(0f, 85f, 170f, 255f)[index]
                             Chip(
                                 label,
-                                kotlin.math.abs(s.f("osc_3_wave_frame", 0f) * 256f - frame) < 5f,
+                                s.wavetableNames[2] == "Basic Shapes" &&
+                                    kotlin.math.abs(s.f("osc_3_wave_frame", 0f) * 256f - frame) < 5f,
                                 VC.gold,
                                 size = 6f,
                                 padH = 2.dp,
