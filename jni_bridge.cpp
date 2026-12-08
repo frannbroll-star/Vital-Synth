@@ -388,6 +388,10 @@ public:
             }
             _applyInitSettings();
             _engine->checkOversampling();
+            // Sampler de fábrica (como SynthBase::initEngine): si no, tras INIT quedaba el ruido/sample
+            // anterior, también como modulador de FM <- SMP, sin que la pantalla lo mostrara.
+            if (vital::Sample *sample = _engine->getSample())
+                sample->init();
         }
         loadDefaultWavetables();
         std::lock_guard<std::mutex> edit(_editLock);
