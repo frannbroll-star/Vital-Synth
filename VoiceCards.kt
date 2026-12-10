@@ -180,9 +180,9 @@ private fun warpAmountCurve(distType: Int, uiVal: Float): Float {
     return s * when (distType) {
         0 -> 0f                               // "Off" → zero en mapping.py
         1, 2 -> kotlin.math.min(1f, 1.3f * a) // Sync / Sync 1/2 Win. (tipo 1) y Sync Window (tipo 2) → sync
-        7 -> a.pow(1.5f)                      // FM <- OSC (from B) → fm_osc de mapping.py
+        7 -> a.pow(1.55f)                      // FM <- OSC (from B) → fm_osc de mapping.py
         9 -> a.pow(0.8f)                      // FM <- SMP (Noise) → fm
-        8 -> kotlin.math.min(1f, 1.5f * a)    // FM <- OSC 3 (FM Sub) → fm_sub
+        8 -> kotlin.math.min(1f, 1.55f * a)    // FM <- OSC 3 (FM Sub) → fm_sub
         else -> a                             // same
     }
 }
