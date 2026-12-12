@@ -222,10 +222,14 @@ private fun filterCutoffModDestination(filter: Int, model: Int): String = when (
 }
 
 /**
- * FM <- OSC (tipo 7): ENV 2 -> FM medida contra Serum (C2, FM 57 %, ENV 2 al 5 %): el aporte de la envolvente en
- * Vital era +1.40 rad contra +1.80 rad de Serum (≈ ×1.28). La forma de la caída (curva -2.0 de Serum) la aplica el motor por conexión env -> FM; ENV y knob DEC CRV siguen lineales.
+ * FM <- OSC (tipo 7): ENV 2 -> FM medida contra Serum (C2, FM 57 %, ENV 2 al 5 %, tutorial de Serum). Primera pasada: ×1.3
+ * (+1.40 rad en Vital contra +1.80 rad de Serum). Segunda pasada, con el piso estático restado en las tomas del 5/10/15 %:
+ * el aporte de la ENV de Serum al 5 % equivale a ~8.6 % en Vital (interpolando 5 %→42 Hz, 10 %→112 Hz), o sea ~×1.7 sobre lo anterior → 1.3 × 1.7 ≈ 2.2.
+ * Con 2.2 el monto de pantalla satura el motor (±1) a partir de ~45 %: el FM llega al máximo antes que en Serum.
+ * La forma de la caída (curva -2.0 de Serum, coincide) la aplica el motor por conexión env -> FM; ENV y knob DEC CRV siguen lineales.
+ * El knob de FM conserva su exponente 1.8 (warpAmountCurve / inversa 1 / 1.8).
  */
-private const val FM_OSC_MOD_SCALE = 1.3f
+private const val FM_OSC_MOD_SCALE = 2.2f
 
 /** Escala del monto de modulación por destino: filter_map.modulation_routes y warp_mod_scale. */
 private fun modAmountScale(destination: String, distType: Int): Float = when {

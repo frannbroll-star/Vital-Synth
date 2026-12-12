@@ -1707,7 +1707,15 @@ public:
             if (vitalJsonHasKey(settings, prefix + "power")) {
                 // Preset stores the raw Vital value (±10); the public API takes ±1.
                 const float rawPower = vitalJsonFloat(settings, prefix + "power", 0.0f);
-                setModulationPower(rawPower / 10.0f, srcName, dstName);
+                if (_isEnvToDistortion(srcName, dstName) && std::fabs(rawPower) < 1e-6f) {
+                    // Vital guarda power = 0 en todo preset: en env -> distortion_amount eso significa "sin potencia
+                    // fijada", no "lineal a propósito". Se queda la curva automática (-2.0 si el OSC está en FM).
+                    std::lock_guard<std::mutex> lock(_lock);
+                    _powerExplicit.erase(std::make_pair(srcName, dstName));
+                    _applyFmEnvPowerLocked(srcName, dstName);
+                } else {
+                    setModulationPower(rawPower / 10.0f, srcName, dstName);
+                }
             }
             return true;
         } catch (...) {
