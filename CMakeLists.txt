@@ -18,7 +18,7 @@ add_subdirectory(${REPO_ROOT}/cpp ${CMAKE_CURRENT_BINARY_DIR}/vital_engine)
 
 find_package(oboe REQUIRED CONFIG)
 
-add_library(vital_jni SHARED jni_bridge.cpp)
+add_library(vital_jni SHARED jni_bridge_.cpp)
 
 target_link_libraries(vital_jni
     VitalEngine
