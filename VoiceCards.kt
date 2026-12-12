@@ -221,6 +221,12 @@ private fun filterCutoffModDestination(filter: Int, model: Int): String = when (
     else -> "filter_${filter}_cutoff"
 }
 
+/**
+ * FM <- OSC (tipo 7): ENV 2 -> FM medida contra Serum (C2, FM 57 %, ENV 2 al 5 %): el aporte de la envolvente en
+ * Vital era +1.40 rad contra +1.80 rad de Serum (≈ ×1.28). La forma de la caída (curva -2.0 de Serum) la aplica el motor por conexión env -> FM; ENV y knob DEC CRV siguen lineales.
+ */
+private const val FM_OSC_MOD_SCALE = 1.3f
+
 /** Escala del monto de modulación por destino: filter_map.modulation_routes y warp_mod_scale. */
 private fun modAmountScale(destination: String, distType: Int): Float = when {
     filterCutoffDestRegex.matches(destination) -> CUTOFF_MOD_SCALE
@@ -228,6 +234,7 @@ private fun modAmountScale(destination: String, distType: Int): Float = when {
     filterBlendTransposeDestRegex.matches(destination) -> BLEND_TRANSPOSE_MOD_SCALE
     oscDistAmountDestRegex.matches(destination) -> when (distType) {
         1, 2 -> 1.3f
+        7 -> FM_OSC_MOD_SCALE
         8 -> 1.5f
         else -> 1f
     }
@@ -643,7 +650,7 @@ class SynthState(val engine: SynthEngine) {
                 val a = abs(amount).coerceIn(0f, 1f)
                 val ui = when (type) {
                     1, 2 -> (a / 1.3f).coerceAtMost(1f)
-                    7 -> a.pow(1f / 1.5f)
+                    7 -> a.pow(1f / 1.8f)
                     9 -> a.pow(1f / 0.8f)
                     8 -> (a / 1.5f).coerceAtMost(1f)
                     else -> a
